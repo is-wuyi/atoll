@@ -15,7 +15,9 @@
 
 第一版传输拓扑是多个入口及其直接复制分支，不执行任意长度、多跳递归转发。入口必须是必要确认节点，每个目标只有一条入边。连接关系是方向性的，不能把 A 能连接 B 推导为客户端能连接 B。
 
-客户端上传入口后查询块确认状态；指定确认到齐才释放流水线工作槽。最终 Commit 再核对内容、权限、CAS、指定节点 Done、非 Suspect 与身份，按原同步 WAL 策略发布。路径失败不会减少确认节点。此版尚不支持原写入计划内更换路线；失败重试原计划或返回明确错误。
+客户端上传入口后查询块确认状态；指定确认到齐才释放流水线工作槽。最终 Commit 再核对内容、权限、CAS、指定节点 Done、非 Suspect 与身份，按原同步 WAL 策略发布。路径失败不会减少确认节点。
+
+`write-path-recovery-v1` 允许客户端在真实目标进度持续很慢时，以 `avoid_paths:["direct"]` 请求有界路径恢复。Master 只在完全相同的 layout、confirmations、RequiredConfirmations、排除集合和原 `HardUntil` 下生成 epoch+1 计划，最多三次恢复，WriteEpoch 与迟到回执 fence 不变；没有可用 circuit 时返回 422，不消耗 epoch/attempt，客户端继续旧计划。Master 的按需 circuit probe 是同步的，probe 后必须刷新规划时间，避免把新观测误判成未来观测。`Recovery.CompletedNodes` 由真实 Done 快照生成并在事务内复核，新传输腿不得指向已完成副本。标准 failed-node 恢复不走该分支，AEAD 和内容确认条件不变。
 
 ## 网络观测与预算
 
@@ -46,6 +48,8 @@ CLI 的节点、客户端 put 和 mount 支持 `-upload-bps`、`-download-bps`�
 `SetTransferBudget.MaxConcurrent` 还作为**单个 Client 的活动计划文件数上限**。Reader 与 `BeginStreamUpload` 在 Master 建档前先取得文件准入，超出者按调用上下文等待；Finish、Close、读失败和 abort 后幂等释放。该 limiter 独立于对象 PUT limiter，避免文件槽与块槽相互死锁。它不协调多个 Client，也不改变每文件两个块流水槽；多块文件或其它客户端仍可能遇到真实的共享预算拒绝，不重试容量/BPS/并发共用的 507。
 
 强制 circuit 的已保留计划不在 payload 中盲目切换路径。客户端 circuit 观测缓存缩短为至多 3 秒，节点 circuit 结果在 3 秒后可参与下一次现有心跳探测；direct、普通 HTTPS、失败/unknown 仍走原期限。后续探测继续使用 normal direct-first 策略，只有真实 direct 观测才能让新计划切回，NAT 持续失败时仍如实保留 circuit。
+
+路径恢复解决的是有界安全换路，不保证节省流量或提速。当前恢复规划可让客户端经 circuit 向未完成副本重新上传完整对象，尚未利用已完成副本作为 circuit 数据源；普通读取也没有同等的慢路径恢复。连续并发、持续慢链路和跨 Client 性能仍需单独验收。
 
 第一版按现有不可变块分工。没有单对象内部的 Range 拼装，没有 EC/COW 编码器，也不是 BitTorrent 公开 swarm。小对象仍可单源，不为并行制造重复流量。
 

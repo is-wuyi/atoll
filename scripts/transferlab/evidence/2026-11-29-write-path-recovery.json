@@ -1,0 +1,109 @@
+{
+  "format": "atoll-write-path-recovery-evidence/1",
+  "date": "2026-11-29",
+  "source_commit": "990d95c86beca0881eeeda8853597013871f39f9",
+  "base_commit": "6d41f82def79ddecf1b1518714271981f46f1b37",
+  "run_id": "bench-20261129-skew-sync36016m-local-bcb006270f01-r14",
+  "scope": "limited_L3_isolated_same_layout_path_recovery",
+  "topology": {
+    "master": "isolated TCP-only P2P on 29651",
+    "client": "one process, one session, one peer and one Client on 29651",
+    "source_node_id": 2,
+    "pending_node_id": 3,
+    "layout": [2, 3],
+    "confirmations": [2, 3],
+    "required_confirmations": 2,
+    "forced_circuit_probes": [
+      {"target_node_id": 2, "status": 200},
+      {"target_node_id": 3, "status": 200}
+    ]
+  },
+  "fault_injection": {
+    "kind": "user-space TCP proxies on both advertised node endpoints; no firewall, NAT, DNS, production timeout or confirmation changes",
+    "initial_bytes_per_second": 65536,
+    "upgraded_bytes_per_second": 1048576,
+    "upgrade_delay_seconds": 360,
+    "upgrade_sent_utc": "2026-11-28T23:01:40Z",
+    "note": "The upgrade occurred after epoch 2 and made same-client readback possible within the unchanged production I/O timeout. These are not sustained-path throughput measurements."
+  },
+  "object": {
+    "logical_size": 16777216,
+    "stored_size": 16785664,
+    "encoding": "aead-record-v1"
+  },
+  "initial_plan": {
+    "epoch": 1,
+    "upload_targets": [2],
+    "legs": [
+      {"from_node_id": 0, "to_node_id": 2, "path": "direct"},
+      {"from_node_id": 2, "to_node_id": 3, "path": "direct"}
+    ]
+  },
+  "recovery": {
+    "request_status": 200,
+    "avoid_paths": ["direct"],
+    "epoch": 2,
+    "attempts": 1,
+    "completed_nodes": [2],
+    "hard_until": "2026-11-29T07:25:44.949185333+08:00",
+    "hard_until_unchanged": true,
+    "layout_unchanged": true,
+    "confirmations_unchanged": true,
+    "upload_targets": [3],
+    "legs": [
+      {"from_node_id": 0, "to_node_id": 3, "path": "circuit"}
+    ],
+    "note": "The successful payload leg is client-to-pending-node circuit. This is not evidence that a node2-to-node3 circuit payload completed."
+  },
+  "put_responses": [
+    {"target_node_id": 2, "path": "direct", "status": 201, "fallback": false, "fallback_upgraded": false},
+    {"target_node_id": 3, "path": "circuit", "status": 201, "fallback": false, "fallback_upgraded": false}
+  ],
+  "upload": {
+    "succeeded": 1,
+    "failed": 0,
+    "double_done": true,
+    "seconds": 336.446270119,
+    "mib_per_second_shaped": 0.04755588461224685
+  },
+  "download": {
+    "succeeded": 1,
+    "failed": 0,
+    "plaintext_sha256_ok": true,
+    "seconds": 37.904377236,
+    "mib_per_second_shaped": 0.4221148365103296
+  },
+  "late_epoch_1_replication": {
+    "status": 409,
+    "reason": "write epoch superseded by newer layout",
+    "expected_fence": true
+  },
+  "negative_and_boundary_results": [
+    "A delayed 1.5-second circuit probe reproduced scheduler: invalid directional link observation with the stale pre-probe planning timestamp; the same regression passed after refreshing the timestamp.",
+    "Two earlier 16 MiB runs completed epoch-2 upload and double Done but failed ordinary readback under sustained 65536 B/s shaping with context deadline exceeded; neither is counted as a complete download or performance success.",
+    "The original 16384 B/s proxy caused libp2p keepalive/write failures and failed-node recovery with avoid_paths=[]; those runs are not direct-to-circuit path-recovery evidence.",
+    "No normal concurrent-8 speedup is claimed. Earlier normal runs remained much slower than strict circuit.",
+    "The current completed-source policy may reupload the full object from the client to a pending replica instead of using the completed replica as a circuit source."
+  ],
+  "verification": {
+    "focused_delayed_probe_regression": "old code failed with 422; fixed code passed",
+    "race_packages": [
+      "client", "cmd/atoll", "cmd/atoll-scheduler", "cmd/transferlab", "console", "integration/peer", "internal/peertrace", "internal/scheduler", "master", "master/meta", "mount", "node", "pkg/access", "pkg/auth", "pkg/contentcrypto", "pkg/edgeidentity", "pkg/keyfile", "pkg/metacrypto", "pkg/peerauth", "pkg/peerhttp", "pkg/peertransport", "pkg/transferbudget", "pkg/types"
+    ],
+    "race_result": "all 23 packages passed in bounded serial groups with GOMAXPROCS=2 (cmd/atoll-scheduler has no test files)",
+    "go_vet": "./... passed"
+  },
+  "raw_report_integrity": {
+    "report_sha256": "8c19317ddf8614e0678714eb62296331ef78e8aa348987414afe341d246c1c27",
+    "recoveries_sha256": "b29ef7352d9fc7523cb3250a635bf9c26289849701e8cb4287c1c14fead93122",
+    "note": "Hashes identify the private raw reports used to produce this sanitized record; no credentials, sessions, private keys, content keys or recovery bundles are included here."
+  },
+  "cleanup": {
+    "source_isolated_directory": "absent",
+    "target_isolated_directory": "absent",
+    "vps_isolated_directory": "absent",
+    "vps_test_port_runtime_rules": "absent",
+    "formal_services_and_easytier": "unchanged",
+    "main_merge_and_production_deployment": "not performed"
+  }
+}

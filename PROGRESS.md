@@ -4,9 +4,9 @@
 
 ## 当前结论
 
-- 当前主阶段：**M1 已取得限定 L3；下一项是慢进展的有界重规划**。自我限速、单 Client 文件准入和实测路径排序均已通过真机功能验收，但性能目标未达成。
-- 当前基线：`4190f8b7c836994e767d9b92b6980ab490c7a699`。
-- 当前位置：全部小文件档及 64/128 MiB 已闭合，单 Client 并发 8 全部双 Done。路径对照发现 direct 复制可慢至约 3.5 KiB/s、circuit 达 247–305 KiB/s；严格 circuit 并发 8 为 12.645 秒，新排序 normal 仍为 344.936 秒，首次慢 direct 的等待尚未被有界重规划解决。
+- 当前主阶段：**M1 与同布局慢路径恢复已取得限定 L3；下一项是恢复数据源复用及连续负载性能验收**。自我限速、单 Client 文件准入、实测路径排序和有界 direct→circuit 恢复均有真机证据，但性能目标未达成。
+- 当前基线：`990d95c86beca0881eeeda8853597013871f39f9`。
+- 当前位置：全部小文件档及 64/128 MiB 已闭合，单 Client 并发 8 全部双 Done。16 MiB 隔离用例已在 layout/confirmations 不变、原 `HardUntil` 不变下完成 epoch 2 circuit 恢复、双 Done 和明文哈希；但该轮使用预定代理速率窗口，且客户端向未完成副本重传完整对象，不能视为 normal 并发提速或 Done-source circuit 复用完成。
 - 不把各能力状态平均成百分比，也不根据代码量估计发布日期。距离由下面尚未通过的验收门表示。
 
 ## 状态定义
@@ -28,7 +28,7 @@ L3 是限定证据，不等于可默认开启。发生回归时记录当前阻�
 | M0 安全对象基线 | 不可变对象、AEAD、精确确认集合、完整回读、权限和撤销在后续修改中持续通过 | 已有多轮 L3 证据；作为每批回归前置，不视为永久免检 |
 | M1 连续数据面 | 同一客户端连续多份 1 MiB 的 1/2/4/8 文件并发上传与下载，以及 64/128 MiB 完整上传/下载；记录实际路径、完整哈希、指定 Done，失败不计速度 | **限定 L3 已通过**。29663/29651 配对全部小文件档及 64/128 MiB 完整，35 上传双 Done、35 下载哈希合格，97 direct/2 circuit，507=0；仍需重复样本和 direct/中继对照 |
 | M2 零配置资源模型 | 无需手填 announce、故障域、headroom 或带宽套餐；自动发现候选并校准能力，未知时保守降级且不虚报独立性/吞吐 | 自动候选与中心接线已有 L3；故障域、保护余量和预算仍需人工资料，整体未闭环 |
-| M3 文件级传输调度 | 文件任务、块、入口、下载选源和跨客户端公平性分层协调；根据实测完成成本调整并发，不降低确认条件 | 单 Client 文件准入取得限定 L3；路径比较已改为 `transferRate` 有效速率，direct 平局偏好。首次慢 direct 的路径质量/有界 optimistic fallback、跨 Client、多块准入和下载文件级调度仍未完成 |
+| M3 文件级传输调度 | 文件任务、块、入口、下载选源和跨客户端公平性分层协调；根据实测完成成本调整并发，不降低确认条件 | 单 Client 文件准入与同布局 direct→circuit 恢复取得限定 L3。恢复仍可能由客户端重传完整对象；Done-source circuit 复用、连续并发性能、跨 Client、多块准入和下载文件级调度仍未完成 |
 | M4 自治保护生命周期 | 默认安全的增加/缩减/迁移、冷数据 EC/COW、容量对账、不确定预留释放、回滚和长期扫描；全程保持旧对象可恢复 | 当前自动保护默认关闭且仅增加副本；EC/COW、缩减、回滚和对账执行器未完成 |
 | M5 中心容灾与自动接管 | 加密备份、用户恢复包、全损重建之后，单主故障可自动接管且不会出现双主写入 | 加密备份与全损恢复已有验收；自动选主/接管未实现 |
 | M6 默认自治总验收 | M0–M5 在目标规模的混合 NAS、离线/重启/慢链路和中心故障下连续通过；新安装无需人工调度资料 | 未达到。只有 M1–M5 都有对应证据后才能进入此阶段 |
@@ -39,8 +39,9 @@ L3 是限定证据，不等于可默认开启。发生回归时记录当前阻�
 | --- | --- | --- | --- |
 | 受邀账号、个人/团队空间、AEAD 与不可变对象 | L3，限定隔离集群 | 在每批传输/自治修改后持续回归 | [P2P 验收](P2P_ACCEPTANCE.md)、[安全验收](SECURITY_ACCEPTANCE.md) |
 | 连续小文件与大文件读写 | L3：全部小文件档与 64/128 MiB 完整，35 上传双 Done、35 下载哈希合格，direct 为主 | 重复样本、direct/EasyTier/raw-TCP 逐跳对照及尾延迟 | [P2P 验收](P2P_ACCEPTANCE.md)、[全链路验收证据](scripts/transferlab/evidence/2026-11-25-upload-admission-accepted.json) |
-| 自动 P2P 候选、直连、打洞与中继 | 限定 L3：direct 已可用，且实测选择已改为 goodput 优先；本配对严格 circuit 显著快于 direct | 慢进展有界重规划，扩大 NAT 配对，不将 circuit 或 direct 的单次速度外推普遍最优 | [P2P 验收](P2P_ACCEPTANCE.md)、[路径对照证据](scripts/transferlab/evidence/2026-11-26-path-cost-comparison.json) |
+| 自动 P2P 候选、直连、打洞与中继 | 限定 L3：direct 已可用，实测选择改为 goodput 优先；同布局 direct→circuit 恢复已完成双 Done 和哈希验收 | 恢复数据源复用、连续并发性能、扩大 NAT 配对；不将受控窗口或单次 circuit/direct 速度外推普遍最优 | [P2P 验收](P2P_ACCEPTANCE.md)、[路径恢复证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json) |
 | 新写布局与精确确认 | L3，限定计划写入 | 连续负载下保持可行规划和双确认闭环 | [计划写入](WRITE_PLANNING.md)、[拓扑传输](TRANSFER_PLANNING.md) |
+| 同布局慢路径恢复 | 限定 L3：epoch 2 circuit、精确 layout/confirmations、原 HardUntil、双 Done 和明文哈希通过 | 复用 Done-source circuit，覆盖连续并发、持续慢链路和更多 NAT 配对；普通读取恢复未闭合 | [P2P 验收](P2P_ACCEPTANCE.md)、[脱敏证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json) |
 | 文件级上传/下载调度 | L3：单 Client 并发 8 全部双 Done，两个准入波次；Reader/挂载释放已覆盖 | 补跨 Client、多块准入、下载观测/选源与公平性 | [拓扑传输](TRANSFER_PLANNING.md)、[全链路验收证据](scripts/transferlab/evidence/2026-11-25-upload-admission-accepted.json) |
 | 传输中反馈、有界续租与换源 | 指定慢链路/断源场景有 L3 | 在连续多文件和大文件中验证尾延迟、恢复及跨客户端预算 | [自治说明](AUTONOMY.md) |
 | 节点故障域、headroom 与带宽资料 | 自动网络候选有 L3；资源资料仍为人工输入 | 自动校准及未知输入的保守策略 | [自治说明](AUTONOMY.md)、[拓扑传输](TRANSFER_PLANNING.md) |
@@ -57,6 +58,13 @@ L3 是限定证据，不等于可默认开启。发生回归时记录当前阻�
 5. 每个开发批次结束后更新“当前结论”、能力证据和下一验收门；只有用户明确批准默认开启或部署时，才可把 L3 写成 L4。
 
 ## 批次日志
+
+### 2026-11-29：同布局慢路径恢复限定 L3
+
+- `990d95c` 补齐按需 circuit probe、真实 Done 快照和 post-probe 规划时间。延迟 1.5 秒 probe 在旧实现上复现 422，修复后通过；全部 23 个根模块包分组 race 与全量 vet 通过。
+- 真机 16 MiB 用例完成 `avoid_paths:["direct"]` → epoch 2 circuit，layout/confirmations 恒为 `[2,3]`，原 `HardUntil` 不变，上传双 Done、下载明文 SHA-256 一致；direct/circuit PUT 都是真实 201，迟到 epoch 1 复制被 409 fence。
+- 本轮代理在 360 秒时从 64 KiB/s 升至 1 MiB/s，上传 336.446 秒、下载 37.904 秒只描述受控窗口。成功腿是客户端 `0→3 circuit`，不是节点 `2→3 circuit`；持续 64 KiB/s 的两轮读取失败保留，normal 并发 8 提速未证明。
+- 下一门是 Done-source circuit 复用、连续并发与持续慢链路、普通读取恢复和跨 Client。隔离目录及 VPS 测试端口规则均已清理，未合并 main、未部署现网。见 [P2P 验收](P2P_ACCEPTANCE.md) 和 [结构化证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json)。
 
 ### 2026-11-26：有效速率评分与首段慢路径边界
 

@@ -1,5 +1,15 @@
 # 内置 P2P：分阶段本地、Linux CI 与隔离公网验收
 
+## 同布局慢路径恢复限定 L3（2026-11-29）
+
+提交 `990d95c86beca0881eeeda8853597013871f39f9` 补齐 `write-path-recovery-v1` 的按需 circuit probe、真实 Done 快照和 post-probe 规划时间。延迟 1.5 秒的 probe 回归在旧实现上稳定复现 `invalid directional link observation`/422，刷新 probe 后 `now` 通过；没有放宽未来观测校验、生产超时、AEAD 或确认条件。全部 23 个根模块包分组 race 通过，`go vet ./...` 通过。
+
+隔离真机 `bench-20261129-skew-sync36016m-local-bcb006270f01-r14` 使用同一进程、会话、peer 和 Client。epoch 1 为 layout/confirmations `[2,3]`，腿为 `0→2 direct`、`2→3 direct`；`avoid_paths:["direct"]` 返回 200 后，epoch 2 仍保持相同集合及原 `HardUntil`，`completed_nodes=[2]`，唯一新腿为 `0→3 circuit`。direct PUT 与 circuit PUT 均真实返回 201，`fallback=false`、`fallback_upgraded=false`；旧 epoch 1 复制随后被 409 fence。最终上传双 Done，16 MiB 明文读回 SHA-256 一致。
+
+本轮两端用户态 TCP 代理从 64 KiB/s 起步，并在 360 秒时升至 1 MiB/s；上传 336.446 秒、下载 37.904 秒只描述该受控窗口，**不是持续慢链路吞吐或 normal 并发 8 提速证据**。成功 payload 腿是客户端向未完成节点 3 的 circuit，不是节点 2→3 circuit；当前实现还会重传完整对象，未完成 Done-source circuit 复用。两轮持续 64 KiB/s 的旧测试均在 epoch 2 双 Done 后读取超时，保留为失败，不与本轮哈希成功合并。普通读取慢路径恢复、连续并发性能及跨 Client 仍未完成。
+
+最终源 NAS、目标 NAS 与 VPS 的 owner 隔离目录均确认不存在，本轮 VPS 端口 runtime 规则不存在，正式服务和 EasyTier 未改，未合并 main、未部署现网。见 [脱敏结构化证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json)。
+
 ## 有效速率评分与首段慢路径边界（2026-11-26）
 
 `4190f8b7c836994e767d9b92b6980ab490c7a699` 进一步把候选比较改为 `transferRate` 有效速率：同时考虑端点预算与历史 goodput，不再把未测 circuit 当成 0。新增 direct=1、circuit=0 的回归在旧实现上错误选 direct，修正后选 circuit；direct/circuit 同成本、direct 更快、双方未知和超预算测量仍保留 direct 平局偏好。scheduler 三轮 race 与根模块全量 race/vet 均通过。
