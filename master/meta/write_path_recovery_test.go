@@ -135,6 +135,42 @@ func TestPathRecoveryPreservesExactLayoutWithoutRetirement(t *testing.T) {
 	}
 }
 
+func TestPathRecoverySkipsCompletedSource(t *testing.T) {
+	s, nodes, _, old, req, choice, revision, now := pathRecoveryMetaFixture(t)
+	descriptor, err := s.ObjectIntegrity(old.Object.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.MarkVerifiedObjectDone(descriptor, nodes[0]); err != nil || !ok {
+		t.Fatalf("complete source rejected: marked=%v err=%v", ok, err)
+	}
+	choice.Recovery.CompletedNodes = []uint64{nodes[0]}
+	choice.Transfer.UploadTargets = []uint64{nodes[1]}
+	choice.Transfer.Legs = []types.WriteTransferLeg{{ToNodeID: nodes[1], Path: "circuit", BPS: 100}}
+	out, chunk, err := s.RecoverWriteChunk(WriteActor{}, req, old, choice, revision, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !types.ContainsUint64(chunk.Done, nodes[0]) || len(out.Transfer.Legs) != 1 || out.Transfer.Legs[0].ToNodeID != nodes[1] || !reflect.DeepEqual(out.Recovery.CompletedNodes, []uint64{nodes[0]}) {
+		t.Fatalf("completed source was not preserved without retransfer: %+v %+v", out, chunk)
+	}
+}
+
+func TestPathRecoveryRejectsMismatchedCompletedNodes(t *testing.T) {
+	s, nodes, _, old, req, choice, revision, now := pathRecoveryMetaFixture(t)
+	descriptor, err := s.ObjectIntegrity(old.Object.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.MarkVerifiedObjectDone(descriptor, nodes[0]); err != nil || !ok {
+		t.Fatalf("complete source rejected: marked=%v err=%v", ok, err)
+	}
+	choice.Recovery.CompletedNodes = []uint64{nodes[1]}
+	if _, _, err := s.RecoverWriteChunk(WriteActor{}, req, old, choice, revision, time.Hour, now); !errors.Is(err, ErrWriteRecoveryRetry) {
+		t.Fatalf("changed completed snapshot was not retried: %v", err)
+	}
+}
+
 func TestPathRecoveryRejectsLayoutAndConfirmationTampering(t *testing.T) {
 	s, nodes, u, old, req, choice, revision, now := pathRecoveryMetaFixture(t)
 	for _, test := range []struct {

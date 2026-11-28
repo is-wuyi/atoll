@@ -98,13 +98,25 @@ func transferObservationCacheTTL(ttl time.Duration, links []types.TransferObserv
 }
 
 func (c *Client) observeWriteTransfer(ctx context.Context, upload types.WriteUpload) (*types.WriteTransferObservation, error) {
+	return c.observeWriteTransferOnPath(ctx, upload, peerhttp.PathUnknown)
+}
+
+func (c *Client) observeWriteTransferOnPath(ctx context.Context, upload types.WriteUpload, requiredPath peerhttp.Path) (*types.WriteTransferObservation, error) {
+	if requiredPath != peerhttp.PathUnknown && requiredPath != peerhttp.PathRelay {
+		return nil, errors.New("unsupported forced transfer probe path")
+	}
+	forced := requiredPath == peerhttp.PathRelay
 	c.transferMu.Lock()
 	defer c.transferMu.Unlock()
 	if c.transferBudget == nil {
 		return nil, errors.New("write transfer planning requires configured client upload and download budgets")
 	}
 	generation := c.transferGeneration()
-	if c.transferObservation != nil && c.transferObservationGen == generation && time.Now().Before(c.transferValidUntil) {
+	if forced {
+		if _, ok := c.transferProbeTransport().(*peerhttp.Transport); !ok {
+			return nil, errors.New("circuit path recovery requires a configured peer transport")
+		}
+	} else if c.transferObservation != nil && c.transferObservationGen == generation && time.Now().Before(c.transferValidUntil) {
 		return c.measuredWriteTransfer(c.transferObservation, generation)
 	}
 	q := url.Values{}
@@ -159,6 +171,9 @@ func (c *Client) observeWriteTransfer(ctx context.Context, upload types.WriteUpl
 			}
 			probeCtx, cancel := context.WithTimeout(ctx, min(3*time.Second, ttl/2))
 			defer cancel()
+			if requiredPath != peerhttp.PathUnknown {
+				probeCtx = peerhttp.WithPath(probeCtx, requiredPath)
+			}
 			link := types.TransferObservation{ToNodeID: node.ID, Path: c.scheme(), ObservedAt: time.Now()}
 			base := c.transferProbeTransport()
 			if _, peer := base.(*peerhttp.Transport); peer {
@@ -207,7 +222,7 @@ func (c *Client) observeWriteTransfer(ctx context.Context, upload types.WriteUpl
 		}
 	}
 	observation.Links = fresh
-	if !c.withTransferGeneration(generation, func() {
+	if !forced && !c.withTransferGeneration(generation, func() {
 		c.transferObservation, c.transferObservedAt = observation, now
 		c.transferValidUntil, c.transferObservationGen = validUntil, generation
 	}) {

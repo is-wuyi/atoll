@@ -51,7 +51,7 @@ func (f *writePathRecoveryHTTPFixture) post(t *testing.T, path, features string,
 }
 
 func writePathRecoveryClientNetwork(nodes []uint64, path peerhttp.Path, now time.Time) *types.WriteTransferObservation {
-	out := &types.WriteTransferObservation{Budget: types.TransferBudget{UploadBPS: 1 << 20, DownloadBPS: 4 << 20, MaxConcurrent: 2}}
+	out := &types.WriteTransferObservation{Budget: types.TransferBudget{UploadBPS: 1 << 20, DownloadBPS: 4 << 20, MaxConcurrent: 1}}
 	for _, id := range nodes {
 		out.Links = append(out.Links, types.TransferObservation{ToNodeID: id, Path: string(path), Available: true, RTTMs: 1, ObservedAt: now})
 	}
@@ -110,10 +110,15 @@ func newWritePathRecoveryHTTPFixture(t *testing.T) *writePathRecoveryHTTPFixture
 	if len(f.plan.Layout.Nodes) != 2 || f.plan.RequiredConfirmations != 2 || f.plan.Transfer == nil {
 		t.Fatalf("invalid initial fixture plan: %+v", f.plan)
 	}
+	hasReplicaLeg := false
 	for _, leg := range f.plan.Transfer.Legs {
 		if leg.Path != string(peerhttp.PathDirect) {
 			t.Fatalf("initial fixture was not direct-only: %+v", f.plan.Transfer.Legs)
 		}
+		hasReplicaLeg = hasReplicaLeg || leg.FromNodeID != 0
+	}
+	if !hasReplicaLeg {
+		t.Fatalf("initial fixture has no node-to-node direct leg: %+v", f.plan.Transfer.Legs)
 	}
 	return f
 }
@@ -161,6 +166,31 @@ func TestWritePathRecoveryHTTPReplacesOnlyDirectPaths(t *testing.T) {
 	var replayed types.PlanWriteChunkResponse
 	if rec := f.post(t, "/writes/chunks/recover", f.features, replay, &replayed); rec.Code != http.StatusOK || replayed.Plan.Layout.Epoch != next.Layout.Epoch || replayed.Plan.Recovery.Attempts != next.Recovery.Attempts {
 		t.Fatalf("normalized replay changed recovery: status=%d old=%+v replay=%+v", rec.Code, next, replayed.Plan)
+	}
+}
+
+func TestWritePathRecoverySkipsDoneSource(t *testing.T) {
+	f := newWritePathRecoveryHTTPFixture(t)
+	f.addCircuitObservations(t)
+	descriptor, err := f.store.ObjectIntegrity(f.plan.Object.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.store.MarkVerifiedObjectDone(descriptor, f.nodes[0]); err != nil || !ok {
+		t.Fatalf("complete source fixture rejected: marked=%v err=%v", ok, err)
+	}
+	req := f.recoveryRequest(peerhttp.PathRelay, "skip-done-source")
+	req.Network.Links = req.Network.Links[1:]
+	var recovered types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", f.features, req, &recovered); rec.Code != http.StatusOK {
+		t.Fatalf("done source was required for recovery: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	next := recovered.Plan
+	if !reflect.DeepEqual(next.Recovery.CompletedNodes, []uint64{f.nodes[0]}) || !reflect.DeepEqual(next.Transfer.UploadTargets, []uint64{f.nodes[1]}) || len(next.Transfer.Legs) != 1 || next.Transfer.Legs[0].FromNodeID != 0 || next.Transfer.Legs[0].ToNodeID != f.nodes[1] || next.Transfer.Legs[0].Path != string(peerhttp.PathRelay) {
+		t.Fatalf("recovery did not skip exactly the done source: %+v", next)
+	}
+	if !types.SameUint64Set(next.Layout.Nodes, f.plan.Layout.Nodes) || !types.SameUint64Set(next.Confirmations, f.plan.Confirmations) || !next.Recovery.HardUntil.Equal(f.plan.Recovery.HardUntil) {
+		t.Fatalf("done-source recovery changed accepted safety: %+v", next)
 	}
 }
 

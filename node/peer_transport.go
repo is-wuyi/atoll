@@ -494,6 +494,26 @@ func (p *nodeP2P) refreshForAuthorize(ctx context.Context) error {
 	}
 }
 
+func (n *Node) validateTransferPeerTarget(nodeID uint64, addr string) error {
+	n.p2pMu.Lock()
+	p := n.p2p
+	n.p2pMu.Unlock()
+	if p == nil {
+		return errP2PClosed
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return errP2PClosed
+	}
+	for _, endpoint := range p.directory.Endpoints {
+		if endpoint.Role == peerauth.RoleNode && endpoint.NodeID == nodeID && endpoint.Addr == addr && time.Now().Before(endpoint.ValidUntil) {
+			return nil
+		}
+	}
+	return fmt.Errorf("transfer target %d does not match the authenticated peer directory", nodeID)
+}
+
 func (p *nodeP2P) endpointFor(addr string) (peerauth.Endpoint, peerauth.Infrastructure, error) {
 	p.mu.RLock()
 	if p.closed {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -385,6 +386,7 @@ func (n *Node) pushWithPlan(ctx context.Context, peerAddr string, plan types.Rep
 			return err
 		}
 		flowBPS = leg.BPS
+		log.Printf("write transfer begin object=%d target=%d planned_path=%s", plan.Object.ObjectID, targetID, leg.Path)
 		ctx = peerhttp.WithPath(ctx, peerhttp.Path(leg.Path))
 		if _, ok := n.transferBase().(*peerhttp.Transport); ok {
 			peerBase = true
@@ -401,13 +403,18 @@ func (n *Node) pushWithPlan(ctx context.Context, peerAddr string, plan types.Rep
 		ctx, cancel = context.WithDeadline(ctx, plan.WriteTransfer.ExpiresAt)
 		defer cancel()
 	}
-	var observedPath atomic.Value
+	var observedPath, observedRemote, observedStream atomic.Value
+	var observedFallback, observedUpgraded atomic.Bool
 	if plan.WriteTransfer != nil {
 		path := n.scheme()
 		if peerBase {
 			path = string(peerhttp.PathUnknown)
 			ctx = peerhttp.WithResponseReporter(ctx, func(observation peerhttp.Observation) {
 				observedPath.Store(string(observation.Path))
+				observedRemote.Store(observation.RemoteAddress)
+				observedStream.Store(observation.StreamID)
+				observedFallback.Store(observation.Fallback)
+				observedUpgraded.Store(observation.FallbackUpgraded)
 			})
 		}
 		observedPath.Store(path)
@@ -455,7 +462,10 @@ func (n *Node) pushWithPlan(ctx context.Context, peerAddr string, plan types.Rep
 	}
 	if plan.WriteTransfer != nil && measured && readErr == nil {
 		path, _ := observedPath.Load().(string)
+		remote, _ := observedRemote.Load().(string)
+		stream, _ := observedStream.Load().(string)
 		goodput := payloadGoodput(plan.Object.Size, elapsed)
+		log.Printf("write transfer complete object=%d target=%d path=%s fallback=%t fallback_upgraded=%t goodput_bps=%d remote=%q stream=%q", plan.Object.ObjectID, targetID, path, observedFallback.Load(), observedUpgraded.Load(), goodput, remote, stream)
 		self := uint64(n.nodeID.Load())
 		if targetID != 0 && self != 0 && goodput > 0 && payloadObservationPath(path) && path != string(peerhttp.PathUnknown) {
 			n.queuePayloadObservation(types.TransferObservation{FromNodeID: self, ToNodeID: targetID, Path: path, Available: true, ThroughputBPS: goodput, ObservedAt: time.Now()})

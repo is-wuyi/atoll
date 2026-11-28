@@ -915,13 +915,13 @@ func ticketableIDPath(path, prefix string) bool {
 	return err == nil && id != 0
 }
 
-// controlBodyHash 只对 POST /pull 的小控制体计算 SHA256 hex（与 master 侧
-// validateControlTicket「/pull 必须带 BodyHash」、GET/PUT /objects 与
+// controlBodyHash 只对 POST /pull 和 POST /transfer-probe 的小控制体计算 SHA256 hex
+// （与 master 侧 validateControlTicket 的白名单、GET/PUT /objects 与
 // PUT /replicate 必须为空的三方约定逐字节一致）。其它 method/path、流式 body
 // （GetBody 为 nil，如对象 PUT）与空 body 一律返回空串——绝不读取对象 payload，
 // body hash 也不是 payload 认证（对象完整性由 master 权威 CRC + staging 归属把关）。
 func controlBodyHash(req *http.Request) (string, error) {
-	if req.Method != http.MethodPost || req.URL == nil || req.URL.Path != "/pull" {
+	if req.Method != http.MethodPost || req.URL == nil || req.URL.Path != "/pull" && req.URL.Path != "/transfer-probe" {
 		return "", nil
 	}
 	if req.Body == nil || req.GetBody == nil {
@@ -1037,7 +1037,7 @@ func (s *nodeSecurity) wrapHandler(next http.Handler) http.Handler {
 		}
 		bodyHash := ""
 		_, retirement := types.RetirementPathID(r.URL.Path)
-		if r.Method == http.MethodPost && (r.URL.Path == "/pull" || retirement) {
+		if r.Method == http.MethodPost && (r.URL.Path == "/pull" || r.URL.Path == "/transfer-probe" || retirement) {
 			data, err := readControlBody(r.Body)
 			if err != nil {
 				if errors.Is(err, errControlBodyTooLarge) {

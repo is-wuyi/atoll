@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -26,7 +28,13 @@ func pathRecoveryFlowPlan(upload types.WriteUpload, data []byte, path peerhttp.P
 		recovery.RequestHash = strings.Repeat("0", 64)
 		recovery.AvoidPaths = []string{string(peerhttp.PathDirect)}
 	}
-	return types.WriteChunkPlan{Index: 0, Object: types.ContentObject{ID: types.ChunkID(upload.ID, 0), Version: 1, LogicalSize: int64(len(data)), StoredSize: int64(len(data)), Encoding: types.PlainEncoding, Checksum: types.CRC32C(data), ChecksumKnown: true}, Layout: types.ReplicaLayout{ObjectID: types.ChunkID(upload.ID, 0), Epoch: epoch, Scheme: "replicate", Nodes: []uint64{1, 2}}, Confirmations: []uint64{1, 2}, RequiredConfirmations: 2, Recovery: recovery, Transfer: &types.WriteTransferPlan{UploadTargets: []uint64{1}, ExpiresAt: hardUntil, Legs: []types.WriteTransferLeg{{ToNodeID: 1, Path: string(path), BPS: 1}, {FromNodeID: 1, ToNodeID: 2, Path: string(path), BPS: 1}}}}
+	plan := types.WriteChunkPlan{Index: 0, Object: types.ContentObject{ID: types.ChunkID(upload.ID, 0), Version: 1, LogicalSize: int64(len(data)), StoredSize: int64(len(data)), Encoding: types.PlainEncoding, Checksum: types.CRC32C(data), ChecksumKnown: true}, Layout: types.ReplicaLayout{ObjectID: types.ChunkID(upload.ID, 0), Epoch: epoch, Scheme: "replicate", Nodes: []uint64{1, 2}}, Confirmations: []uint64{1, 2}, RequiredConfirmations: 2, Recovery: recovery, Transfer: &types.WriteTransferPlan{UploadTargets: []uint64{1}, ExpiresAt: hardUntil, Legs: []types.WriteTransferLeg{{ToNodeID: 1, Path: string(path), BPS: 1}, {FromNodeID: 1, ToNodeID: 2, Path: string(path), BPS: 1}}}}
+	if attempts > 0 {
+		plan.Recovery.CompletedNodes = []uint64{1}
+		plan.Transfer.UploadTargets = []uint64{2}
+		plan.Transfer.Legs = []types.WriteTransferLeg{{ToNodeID: 2, Path: string(path), BPS: 1}}
+	}
+	return plan
 }
 
 func pathRecoveryFlowResponse(r *http.Request, status int, value any) (*http.Response, error) {
@@ -38,15 +46,36 @@ func pathRecoveryFlowResponse(r *http.Request, status int, value any) (*http.Res
 }
 
 func TestUploadRecoverableChunkUsesAvoidDirect(t *testing.T) {
-	c := New("http://master.test")
+	health := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer health.Close()
+	c, err := NewSecure("https://master.test", health.Client().Transport.(*http.Transport).TLSClientConfig.Clone(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.SetPutTimeout(40 * time.Millisecond)
 	c.writePathRecovery = true
+	c.transferEnabled = true
+	if err := c.SetTransferBudget(types.TransferBudget{UploadBPS: 1024, DownloadBPS: 1024, MaxConcurrent: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var probePaths []peerhttp.Path
+	if err := c.SetPeerResolver(func(context.Context, string) (peerhttp.PeerDialer, error) {
+		return func(ctx context.Context) peerhttp.PeerDial {
+			path, _ := peerhttp.RequiredPath(ctx)
+			probePaths = append(probePaths, path)
+			conn, err := net.Dial("tcp", health.Listener.Addr().String())
+			return peerhttp.PeerDial{Conn: conn, Err: err, Path: path, Identity: "recovery-fixture"}
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.secTransport.base.(*peerhttp.Transport).Close()
 	upload := types.WriteUpload{ID: types.StagingInodeBase + 7, PlanID: "path-flow", Revision: 1}
 	data := bytes.Repeat([]byte("p"), 64)
 	hardUntil := time.Now().Add(5 * time.Second)
 	initial := pathRecoveryFlowPlan(upload, data, peerhttp.PathDirect, hardUntil, 1, 0, "")
 	// The ingress replica is complete; only its direct replication leg is slow.
-	chunk := types.ChunkInfo{ID: initial.Object.ID, Index: 0, Size: initial.Object.StoredSize, Checksum: initial.Object.Checksum, ChecksumKnown: true, Replicas: []uint64{1, 2}, Done: []uint64{1}}
+	chunk := types.ChunkInfo{ID: initial.Object.ID, Index: 0, Size: initial.Object.StoredSize, Checksum: initial.Object.Checksum, ChecksumKnown: true, Replicas: []uint64{1, 2}}
 	nodes := []types.NodeInfo{{ID: 1, Addr: "node1.test:80"}, {ID: 2, Addr: "node2.test:80"}}
 	var epoch atomic.Uint64
 	epoch.Store(1)
@@ -76,14 +105,20 @@ func TestUploadRecoverableChunkUsesAvoidDirect(t *testing.T) {
 				chunkStatus.Done = []uint64{1, 2}
 			} else {
 				bytesReceived := statusCalls.Add(1)
+				chunkStatus.Done = []uint64{1}
 				chunkStatus.Progress = []types.WriteNodeProgress{{NodeID: 1, Attempt: 1, Bytes: bytesReceived, UpdatedAt: time.Now()}, {NodeID: 2, Attempt: 1, Bytes: bytesReceived, UpdatedAt: time.Now()}}
 			}
 			status.Chunks = []types.WriteChunkStatus{chunkStatus}
 			return pathRecoveryFlowResponse(r, http.StatusOK, status)
+		case r.URL.Path == "/writes/transfer-nodes":
+			return pathRecoveryFlowResponse(r, http.StatusOK, types.WriteTransferNodes{Nodes: []types.NodeInfo{{ID: 1, Addr: health.Listener.Addr().String()}}, ObservationTTLSeconds: 30})
 		case r.URL.Path == "/writes/chunks/recover":
 			var req types.RecoverWriteChunkRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				return nil, err
+			}
+			if req.Network == nil || len(req.Network.Links) != 1 || !req.Network.Links[0].Available || req.Network.Links[0].Path != string(peerhttp.PathRelay) {
+				return nil, fmt.Errorf("recovery did not submit fresh circuit evidence: %+v", req.Network)
 			}
 			mu.Lock()
 			requests = append(requests, req)
@@ -108,6 +143,9 @@ func TestUploadRecoverableChunkUsesAvoidDirect(t *testing.T) {
 	}
 	if len(putEpochs) != 2 || putEpochs[0] != 1 || putEpochs[1] != 2 {
 		t.Fatalf("recovery did not fence the second upload epoch: %v", putEpochs)
+	}
+	if !reflect.DeepEqual(probePaths, []peerhttp.Path{peerhttp.PathRelay}) {
+		t.Fatalf("path recovery did not make exactly one forced circuit probe: %v", probePaths)
 	}
 }
 

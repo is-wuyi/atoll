@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestWriteRecoveryPreservesAcceptedCountsAndCompletedNodes(t *testing.T) {
@@ -74,7 +75,7 @@ func TestWriteRecoveryNeverWeakensDomainOrCapacityConstraints(t *testing.T) {
 
 func TestWriteRecoveryExactConfirmationsConstrainCandidates(t *testing.T) {
 	s, o, now := writeWorld()
-	d, err := PlanWriteRecoveryExactAt(&s, o, 3, []string{"a", "c"}, []string{"a", "b", "c"}, now)
+	d, err := PlanWriteRecoveryExactAt(&s, o, 3, []string{"a", "c"}, []string{"a", "b", "c"}, nil, now)
 	if err != nil || d.Plan == nil || d.RequiredConfirmations != 2 || !reflect.DeepEqual(d.ConfirmationNodes, []string{"a", "c"}) {
 		t.Fatalf("exact confirmation set was not preserved: %+v %v", d, err)
 	}
@@ -82,9 +83,31 @@ func TestWriteRecoveryExactConfirmationsConstrainCandidates(t *testing.T) {
 		t.Fatalf("exact recovery failed independent validation: %+v", d.Validation)
 	}
 	s.Nodes[2].Online = false
-	d, err = PlanWriteRecoveryExactAt(&s, o, 3, []string{"a", "c"}, []string{"a", "b", "c"}, now)
+	d, err = PlanWriteRecoveryExactAt(&s, o, 3, []string{"a", "c"}, []string{"a", "b", "c"}, nil, now)
 	if err == nil && d.Plan != nil {
 		t.Fatalf("unavailable exact confirmation was replaced: %+v", d)
+	}
+}
+
+func TestWritePathRecoverySkipsCompletedSource(t *testing.T) {
+	s, obj, now := transferWorld()
+	s.Network.Links = []LinkObservation{
+		{From: "client", To: "a", Path: TransferRelay, Available: true, RTTMs: 1, Confidence: 1, ObservedAt: now, ValidUntil: now.Add(time.Minute)},
+		{From: "client", To: "b", Path: TransferRelay, Available: true, RTTMs: 2, Confidence: 1, ObservedAt: now, ValidUntil: now.Add(time.Minute)},
+		{From: "a", To: "b", Path: TransferRelay, Available: true, RTTMs: 2, Confidence: 1, ObservedAt: now, ValidUntil: now.Add(time.Minute)},
+	}
+	d, err := PlanWriteRecoveryExactAt(&s, obj, 2, []string{"a", "b"}, []string{"a", "b"}, []string{"a"}, now)
+	if err != nil || d.Plan == nil || d.Transfer == nil {
+		t.Fatalf("completed source blocked recovery: %+v %v", d, err)
+	}
+	if len(d.Plan.TargetLayout.Replicas) != 2 || d.RequiredConfirmations != 2 || !reflect.DeepEqual(d.ConfirmationNodes, []string{"a", "b"}) {
+		t.Fatalf("recovery changed the accepted layout: %+v", d)
+	}
+	if !reflect.DeepEqual(d.Transfer.UploadTargets, []string{"b"}) || !reflect.DeepEqual(d.Transfer.Legs, []TransferLeg{{From: "client", To: "b", Path: TransferRelay, BPS: 250}}) {
+		t.Fatalf("recovery required an unnecessary completed-source transfer: %+v", d.Transfer)
+	}
+	if d.Validation == nil || !d.Validation.Passed {
+		t.Fatalf("completed-aware recovery failed independent validation: %+v", d.Validation)
 	}
 }
 

@@ -8,18 +8,46 @@ import (
 	"time"
 )
 
+func pendingWriteRecoveryTargets(targets, completed []string) []string {
+	var pending []string
+	for _, id := range targets {
+		if !stringMember(completed, id) {
+			pending = append(pending, id)
+		}
+	}
+	return pending
+}
+
+func buildWriteRecoveryCandidate(e *engine, obj ObjectRequirement, targets, confirms, pending, completed []string, now time.Time) (writeCandidate, bool) {
+	withoutNetwork := *e.snap
+	withoutNetwork.Network = nil
+	engineCopy := *e
+	engineCopy.snap = &withoutNetwork
+	candidate, ok := buildWriteCandidate(&engineCopy, obj, targets, confirms, now)
+	if !ok || e.snap.Network == nil {
+		return candidate, ok
+	}
+	transfer, err := planWriteTransfer(e.snap.Network, pending, pendingWriteRecoveryTargets(confirms, completed), obj.SizeBytes, now)
+	if err != nil {
+		return writeCandidate{}, false
+	}
+	candidate.decision.Transfer = transfer
+	candidate.latency = math.Max(1, transfer.EstimatedSeconds*1000)
+	return candidate, true
+}
+
 // Counts are the accepted write contract, not a new global replica policy.
 func PlanWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, minConfirmations int, retained []string, now time.Time) (WriteDecision, error) {
-	return planWriteRecoveryAt(snap, obj, minReplicas, minConfirmations, nil, retained, now)
+	return planWriteRecoveryAt(snap, obj, minReplicas, minConfirmations, nil, retained, nil, now)
 }
 
 // PlanWriteRecoveryExactAt keeps an already accepted confirmation set unchanged.
 // It is used for path-only recovery, where a faster route must not alter write safety.
-func PlanWriteRecoveryExactAt(snap *Snapshot, obj ObjectRequirement, minReplicas int, confirmations, retained []string, now time.Time) (WriteDecision, error) {
-	return planWriteRecoveryAt(snap, obj, minReplicas, len(confirmations), confirmations, retained, now)
+func PlanWriteRecoveryExactAt(snap *Snapshot, obj ObjectRequirement, minReplicas int, confirmations, retained, completed []string, now time.Time) (WriteDecision, error) {
+	return planWriteRecoveryAt(snap, obj, minReplicas, len(confirmations), confirmations, retained, completed, now)
 }
 
-func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, minConfirmations int, exactConfirmations, retained []string, now time.Time) (WriteDecision, error) {
+func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, minConfirmations int, exactConfirmations, retained, completed []string, now time.Time) (WriteDecision, error) {
 	out := WriteDecision{ObjectID: obj.ObjectID, Status: StatusNoFeasible}
 	work, err := writeInput(snap, obj, now)
 	if err != nil {
@@ -51,6 +79,13 @@ func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, min
 	for i, id := range keep {
 		if id == "" || i > 0 && id == keep[i-1] || !stringMember(eligible, id) {
 			return out, fmt.Errorf("scheduler: invalid retained write replica")
+		}
+	}
+	completed = append([]string(nil), completed...)
+	sort.Strings(completed)
+	for i, id := range completed {
+		if id == "" || i > 0 && completed[i-1] == id || !stringMember(keep, id) || !stringMember(eligible, id) {
+			return out, fmt.Errorf("scheduler: invalid completed recovery replica")
 		}
 	}
 	var remaining []string
@@ -115,7 +150,14 @@ func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, min
 					progress = true
 					used++
 					evaluated++
-					if candidate, ok := buildWriteCandidate(e, obj, targets, sets[round], now); ok {
+					var candidate writeCandidate
+					var ok bool
+					if exactConfirmations != nil && len(completed) > 0 {
+						candidate, ok = buildWriteRecoveryCandidate(e, obj, targets, sets[round], pendingWriteRecoveryTargets(targets, completed), completed, now)
+					} else {
+						candidate, ok = buildWriteCandidate(e, obj, targets, sets[round], now)
+					}
+					if ok {
 						candidates = append(candidates, candidate)
 					}
 					if used == budget {
@@ -173,7 +215,7 @@ func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, min
 	out = candidates[0].decision
 	out.EvaluatedCandidates = evaluated
 	out.Reasons = []string{"recovery preserved accepted protection requirements and completed replicas", "replacement selection is bounded and independently validated"}
-	out.Validation = validateWriteRecoveryDecisionAt(work, obj, out, minReplicas, minConfirmations, exactConfirmations, keep, now)
+	out.Validation = validateWriteRecoveryDecisionAt(work, obj, out, minReplicas, minConfirmations, exactConfirmations, keep, completed, now)
 	if !out.Validation.Passed {
 		out.Status, out.Plan, out.Transfer = StatusNoFeasible, nil, nil
 		out.ConfirmationNodes, out.RequiredConfirmations = nil, 0
@@ -183,11 +225,15 @@ func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, min
 }
 
 func ValidateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, decision WriteDecision, minReplicas, minConfirmations int, retained []string, now time.Time) *ValidationReport {
-	return validateWriteRecoveryDecisionAt(snap, obj, decision, minReplicas, minConfirmations, nil, retained, now)
+	return validateWriteRecoveryDecisionAt(snap, obj, decision, minReplicas, minConfirmations, nil, retained, nil, now)
 }
 
-func validateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, decision WriteDecision, minReplicas, minConfirmations int, exactConfirmations, retained []string, now time.Time) *ValidationReport {
-	report := ValidateWriteDecisionAt(snap, obj, decision, now)
+func validateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, decision WriteDecision, minReplicas, minConfirmations int, exactConfirmations, retained, completed []string, now time.Time) *ValidationReport {
+	layoutSnap := *snap
+	layoutSnap.Network = nil
+	layoutDecision := decision
+	layoutDecision.Transfer = nil
+	report := ValidateWriteDecisionAt(&layoutSnap, obj, layoutDecision, now)
 	if minReplicas < 1 || minConfirmations < 1 || minConfirmations > minReplicas || decision.Plan == nil || len(decision.Plan.TargetLayout.Replicas) < minReplicas || decision.RequiredConfirmations < minConfirmations {
 		violate(report, VInsufficientShards, "recovery weakened accepted write requirements")
 	}
@@ -195,6 +241,13 @@ func validateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, deci
 		var targets []string
 		for _, placement := range decision.Plan.TargetLayout.Replicas {
 			targets = append(targets, placement.NodeID)
+		}
+		if snap.Network != nil {
+			if err := validateWriteTransfer(snap.Network, decision.Transfer, pendingWriteRecoveryTargets(targets, completed), pendingWriteRecoveryTargets(decision.ConfirmationNodes, completed), obj.SizeBytes, now); err != nil {
+				violate(report, VBudgetExceeded, err.Error())
+			}
+		} else if decision.Transfer != nil {
+			violate(report, VBudgetExceeded, "transfer plan has no directional network snapshot")
 		}
 		if exactConfirmations != nil {
 			exact := append([]string(nil), exactConfirmations...)
@@ -204,6 +257,13 @@ func validateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, deci
 			if decision.RequiredConfirmations != len(exact) || !reflect.DeepEqual(got, exact) {
 				violate(report, VLayoutMismatch, "recovery changed the exact confirmation set")
 			}
+		}
+		seenCompleted := map[string]bool{}
+		for _, id := range completed {
+			if seenCompleted[id] || !stringMember(retained, id) {
+				violate(report, VLayoutMismatch, "recovery completed set is duplicated or outside retained replicas")
+			}
+			seenCompleted[id] = true
 		}
 		seen := map[string]bool{}
 		for _, id := range retained {

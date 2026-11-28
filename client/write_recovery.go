@@ -27,6 +27,7 @@ func (c *Client) recoveryIdleTimeout() time.Duration {
 }
 
 var errWritePathRecovery = errors.New("required write replica is too slow on the direct path")
+var errWritePathProbe = errors.New("circuit path probe unavailable")
 
 type writePathProgressSample struct {
 	attempt uint64
@@ -426,6 +427,10 @@ func (c *Client) recoverWritePlan(ctx context.Context, req types.RecoverWriteChu
 }
 
 func validateRecoveredWritePlan(old, next types.WriteChunkPlan, req types.RecoverWriteChunkRequest, pathRecovery bool) error {
+	return validateRecoveredWritePlanWithCompleted(old, next, req, pathRecovery, nil)
+}
+
+func validateRecoveredWritePlanWithCompleted(old, next types.WriteChunkPlan, req types.RecoverWriteChunkRequest, pathRecovery bool, completed []uint64) error {
 	if next.Recovery == nil || next.Recovery.Epoch != old.Recovery.Epoch+1 || next.Recovery.OperationID != req.OpID || next.Recovery.Attempts != old.Recovery.Attempts+1 || !next.Recovery.HardUntil.Equal(old.Recovery.HardUntil) || next.RequiredConfirmations < old.RequiredConfirmations || len(next.Layout.Nodes) < len(old.Layout.Nodes) || (next.Transfer == nil) != (old.Transfer == nil) || !reflect.DeepEqual(next.Recovery.FailedNodes, req.FailedNodes) || !reflect.DeepEqual(next.Recovery.AvoidPaths, req.AvoidPaths) {
 		return errors.New("master returned inconsistent recovery plan")
 	}
@@ -435,14 +440,25 @@ func validateRecoveredWritePlan(old, next types.WriteChunkPlan, req types.Recove
 		}
 	}
 	if len(req.AvoidPaths) == 0 {
+		if len(next.Recovery.CompletedNodes) > 0 {
+			return errors.New("master attached completed nodes to legacy recovery")
+		}
 		return nil
 	}
 	if !pathRecovery || old.Transfer == nil || !types.SameUint64Set(next.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(next.Confirmations, old.Confirmations) || next.RequiredConfirmations != old.RequiredConfirmations || !types.SameUint64Set(next.Recovery.Excluded, old.Recovery.Excluded) {
 		return errors.New("master changed the accepted layout during path recovery")
 	}
+	for _, id := range completed {
+		if !types.ContainsUint64(next.Recovery.CompletedNodes, id) {
+			return errors.New("master omitted a newly completed replica")
+		}
+	}
 	for _, leg := range next.Transfer.Legs {
 		if leg.Path == req.AvoidPaths[0] {
 			return errors.New("master returned an avoided recovery path")
+		}
+		if types.ContainsUint64(completed, leg.ToNodeID) {
+			return errors.New("master scheduled a new transfer to a completed replica")
 		}
 	}
 	return nil
@@ -500,12 +516,43 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 			c.transferMu.Lock()
 			c.transferObservation = nil
 			c.transferMu.Unlock()
-			observation, err := c.observeWriteTransfer(ctx, upload)
+			requiredPath := peerhttp.PathUnknown
+			if len(avoidPaths) == 1 && avoidPaths[0] == string(peerhttp.PathDirect) {
+				// A reachable but slow direct probe never discovers its relay alternative.
+				// Path recovery needs fresh evidence, not an invented circuit candidate.
+				requiredPath = peerhttp.PathRelay
+			}
+			observation, err := c.observeWriteTransferOnPath(ctx, upload, requiredPath)
+			if err != nil && requiredPath == peerhttp.PathRelay {
+				var httpErr *HTTPError
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &httpErr) {
+					return err
+				}
+				err = fmt.Errorf("%w: %v", errWritePathProbe, err)
+			}
 			if err != nil {
+				if len(req.AvoidPaths) > 0 && errors.Is(err, errWritePathProbe) {
+					allowPathRecovery = false
+					continue
+				}
 				return err
 			}
 			req.Network = observation
 			recoverCtx = context.WithValue(ctx, transferSubmissionKey{}, generation)
+		}
+		var completed []uint64
+		if len(req.AvoidPaths) > 0 {
+			latest, err := c.currentRecoveryStatus(ctx, upload, out.Plan)
+			if err != nil {
+				return err
+			}
+			completed = append(completed, latest.Done...)
+		} else {
+			for _, id := range out.Chunk.Done {
+				if !types.ContainsUint64(out.Chunk.Suspect, id) {
+					completed = append(completed, id)
+				}
+			}
 		}
 		var next types.PlanWriteChunkResponse
 		if err := c.recoverWritePlan(recoverCtx, req, &next); err != nil {
@@ -521,7 +568,7 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 		if err := validatePlannedChunk(geometry, next); err != nil {
 			return err
 		}
-		if err := validateRecoveredWritePlan(out.Plan, next.Plan, req, c.writePathRecovery); err != nil {
+		if err := validateRecoveredWritePlanWithCompleted(out.Plan, next.Plan, req, c.writePathRecovery, completed); err != nil {
 			return err
 		}
 		out = next

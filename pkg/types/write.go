@@ -81,14 +81,15 @@ type WriteTransferPlan struct {
 }
 
 type WriteRecovery struct {
-	Epoch       uint64    `json:"epoch"`
-	Attempts    uint32    `json:"attempts"`
-	HardUntil   time.Time `json:"hard_until"`
-	Excluded    []uint64  `json:"excluded,omitempty"`
-	OperationID string    `json:"operation_id,omitempty"`
-	RequestHash string    `json:"request_hash,omitempty"`
-	FailedNodes []uint64  `json:"failed_nodes,omitempty"`
-	AvoidPaths  []string  `json:"avoid_paths,omitempty"`
+	Epoch          uint64    `json:"epoch"`
+	Attempts       uint32    `json:"attempts"`
+	HardUntil      time.Time `json:"hard_until"`
+	Excluded       []uint64  `json:"excluded,omitempty"`
+	OperationID    string    `json:"operation_id,omitempty"`
+	RequestHash    string    `json:"request_hash,omitempty"`
+	FailedNodes    []uint64  `json:"failed_nodes,omitempty"`
+	AvoidPaths     []string  `json:"avoid_paths,omitempty"`
+	CompletedNodes []uint64  `json:"completed_nodes,omitempty"`
 }
 
 type WriteChunkPlan struct {

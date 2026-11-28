@@ -34,6 +34,7 @@ type transferLinkStore struct {
 	// even if a later zero-throughput failure becomes the visible link. Health
 	// probes may not clear measured payload evidence before its own TTL.
 	measured map[string]scheduler.LinkObservation
+	probes   map[transferProbeLeg]time.Time
 }
 
 func (s *Server) transferObservationsAt(now time.Time) []scheduler.LinkObservation {

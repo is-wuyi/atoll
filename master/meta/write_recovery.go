@@ -197,8 +197,17 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 			return ErrWritePlanConflict
 		}
 		if len(req.AvoidPaths) > 0 {
+			var completed []uint64
+			for _, id := range chunk.Done {
+				if !types.ContainsUint64(chunk.Suspect, id) {
+					completed = append(completed, id)
+				}
+			}
 			if choice.Recovery == nil || !types.SameUint64Set(choice.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(choice.Confirmations, old.Confirmations) || choice.RequiredConfirmations != old.RequiredConfirmations || !reflect.DeepEqual(choice.Recovery.AvoidPaths, req.AvoidPaths) {
 				return ErrWritePlanConflict
+			}
+			if !types.SameUint64Set(choice.Recovery.CompletedNodes, completed) {
+				return ErrWriteRecoveryRetry
 			}
 		}
 		if choice.Index != old.Index || choice.Object != old.Object || choice.RequiredConfirmations < old.RequiredConfirmations || len(choice.Layout.Nodes) < len(old.Layout.Nodes) || choice.Layout.Epoch != old.Layout.Epoch+1 || choice.Recovery == nil || choice.Recovery.Epoch != choice.Layout.Epoch || choice.Recovery.Attempts != old.Recovery.Attempts+1 || !choice.Recovery.HardUntil.Equal(old.Recovery.HardUntil) || choice.Recovery.OperationID != req.OpID || choice.Recovery.RequestHash != RecoveryRequestHash(req) || !reflect.DeepEqual(choice.Recovery.Excluded, expectedRecoveryExclusions(old, choice, req.FailedNodes)) || !reflect.DeepEqual(choice.Recovery.FailedNodes, req.FailedNodes) || !reflect.DeepEqual(choice.Recovery.AvoidPaths, req.AvoidPaths) {

@@ -67,6 +67,47 @@ func TestSameUint64Set(t *testing.T) {
 	}
 }
 
+func TestWritePathRecoveryCompletedGeometry(t *testing.T) {
+	req, original := pathRecoveryPlanFixture()
+	original.Recovery.CompletedNodes = []uint64{1}
+	original.Transfer.UploadTargets = []uint64{2}
+	original.Transfer.Legs = []WriteTransferLeg{{ToNodeID: 2, Path: "circuit", BPS: 1}}
+	if err := ValidateWriteChunkPlan(req, original); err != nil {
+		t.Fatalf("completed source was forced into the new transfer graph: %v", err)
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*WriteChunkPlan)
+	}{
+		{"leg-to-completed", func(p *WriteChunkPlan) {
+			p.Transfer.Legs = append(p.Transfer.Legs, WriteTransferLeg{FromNodeID: 2, ToNodeID: 1, Path: "circuit", BPS: 1})
+		}},
+		{"missing-pending-leg", func(p *WriteChunkPlan) { p.Transfer.Legs = nil }},
+		{"completed-outside", func(p *WriteChunkPlan) { p.Recovery.CompletedNodes = []uint64{3} }},
+		{"completed-duplicate", func(p *WriteChunkPlan) { p.Recovery.CompletedNodes = []uint64{1, 1} }},
+		{"legacy-completed", func(p *WriteChunkPlan) {
+			p.Recovery.AvoidPaths = nil
+			p.Recovery.FailedNodes = []uint64{3}
+			p.Recovery.Excluded = []uint64{3}
+		}},
+		{"completed-without-transfer", func(p *WriteChunkPlan) { p.Transfer = nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plan := original
+			r := *original.Recovery
+			r.CompletedNodes = append([]uint64(nil), original.Recovery.CompletedNodes...)
+			plan.Recovery = &r
+			transfer := *original.Transfer
+			transfer.Legs = append([]WriteTransferLeg(nil), original.Transfer.Legs...)
+			plan.Transfer = &transfer
+			test.edit(&plan)
+			if err := ValidateWriteChunkPlan(req, plan); err == nil {
+				t.Fatal("invalid completed recovery geometry accepted")
+			}
+		})
+	}
+}
+
 func TestPathRecoveryDeadlineGeometry(t *testing.T) {
 	req, plan := pathRecoveryPlanFixture()
 	plan.Transfer.ExpiresAt = plan.Recovery.HardUntil.Add(time.Nanosecond)

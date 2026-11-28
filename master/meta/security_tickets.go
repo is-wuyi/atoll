@@ -243,6 +243,9 @@ func validateControlTicket(req access.TicketRequest) bool {
 	if req.Path == "/pull" {
 		return req.Method == http.MethodPost && req.BodyHash != ""
 	}
+	if req.Path == "/transfer-probe" {
+		return req.Method == http.MethodPost && req.Query == "" && len(req.BodyHash) == 64
+	}
 	if req.Path == "/admin/objects" {
 		return req.Method == http.MethodGet
 	}

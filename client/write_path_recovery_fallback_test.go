@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,9 +19,27 @@ import (
 )
 
 func TestUploadRecoverableChunkNoCircuitContinuesOriginalPlan(t *testing.T) {
-	c := New("http://master.test")
+	c, err := NewSecure("https://master.test", &tls.Config{MinVersion: tls.VersionTLS12}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.SetPutTimeout(40 * time.Millisecond)
 	c.writePathRecovery = true
+	c.transferEnabled = true
+	if err := c.SetTransferBudget(types.TransferBudget{UploadBPS: 1024, DownloadBPS: 1024, MaxConcurrent: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var probePaths []peerhttp.Path
+	if err := c.SetPeerResolver(func(context.Context, string) (peerhttp.PeerDialer, error) {
+		return func(ctx context.Context) peerhttp.PeerDial {
+			path, _ := peerhttp.RequiredPath(ctx)
+			probePaths = append(probePaths, path)
+			return peerhttp.PeerDial{Err: fmt.Errorf("fixture has no circuit"), Path: peerhttp.PathUnknown}
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.secTransport.base.(*peerhttp.Transport).Close()
 	upload := types.WriteUpload{ID: types.StagingInodeBase + 7, PlanID: "path-fallback", Revision: 1}
 	data := bytes.Repeat([]byte("p"), 1024)
 	hardUntil := time.Now().Add(5 * time.Second)
@@ -50,10 +69,15 @@ func TestUploadRecoverableChunkNoCircuitContinuesOriginalPlan(t *testing.T) {
 				chunkStatus.Progress = []types.WriteNodeProgress{{NodeID: 1, Attempt: 1, Bytes: bytesReceived, UpdatedAt: time.Now()}, {NodeID: 2, Attempt: 1, Bytes: bytesReceived, UpdatedAt: time.Now()}}
 			}
 			return pathRecoveryFlowResponse(r, http.StatusOK, types.WriteStatus{UploadID: upload.ID, Chunks: []types.WriteChunkStatus{chunkStatus}})
+		case r.URL.Path == "/writes/transfer-nodes":
+			return pathRecoveryFlowResponse(r, http.StatusOK, types.WriteTransferNodes{Nodes: []types.NodeInfo{{ID: 1, Addr: "node1.test:443"}}, ObservationTTLSeconds: 30})
 		case r.URL.Path == "/writes/chunks/recover":
 			var req types.RecoverWriteChunkRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				return nil, err
+			}
+			if req.Network == nil || len(req.Network.Links) != 1 || req.Network.Links[0].Available || req.Network.Links[0].Path != string(peerhttp.PathUnknown) || req.Network.Links[0].ThroughputBPS != 0 {
+				return nil, fmt.Errorf("failed circuit probe became usable evidence: %+v", req.Network)
 			}
 			mu.Lock()
 			requests = append(requests, req)
@@ -74,5 +98,8 @@ func TestUploadRecoverableChunkNoCircuitContinuesOriginalPlan(t *testing.T) {
 	defer mu.Unlock()
 	if len(requests) != 1 || len(requests[0].FailedNodes) != 0 || len(requests[0].AvoidPaths) != 1 || requests[0].AvoidPaths[0] != "direct" {
 		t.Fatalf("path recovery was retried or changed into node exclusion: %+v", requests)
+	}
+	if len(probePaths) != 1 || probePaths[0] != peerhttp.PathRelay {
+		t.Fatalf("no-circuit fallback did not use a bounded forced circuit probe: %v", probePaths)
 	}
 }

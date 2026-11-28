@@ -12,7 +12,7 @@ package node
 //     symlink / 非 regular / 损坏 / 内容不匹配，且不改旧字节（inode 与内容不变）。
 //  3. securityMarkerPresent：dangling symlink 也必须让 legacy Handler fail-closed
 //     （os.Stat 会把 dangling 判成「不存在」而静默退回 legacy）。
-//  4. controlBodyHash 只对 POST /pull 生效：GET /objects/{id} 与 PUT
+//  4. controlBodyHash 只对 POST /pull 与 /transfer-probe 生效：GET /objects/{id} 与 PUT
 //     /replicate/{id} 的 payload 恒空哈希，绝不读 payload/GetBody（流式 body
 //     连字节都不被触碰）。
 //  5. safePeerURL 拒 fragment/RawFragment；isMasterOrigin 拒 userinfo/opaque/
@@ -354,7 +354,7 @@ func TestHardeningMarkerRejectsNonRegular(t *testing.T) {
 	}
 }
 
-// ---- 2. controlBodyHash 只对 POST /pull 生效 ----
+// ---- 2. controlBodyHash 只对白名单小控制体生效 ----
 
 // authorizePeer 只允许 GET /objects/{id} 与 PUT /replicate/{id}：两者的
 // payload body 恒空哈希，且绝不读取 payload（GetBody 只被「看一眼」——
@@ -405,9 +405,9 @@ func TestHardeningPeerPayloadHashAlwaysEmpty(t *testing.T) {
 	}
 }
 
-// controlBodyHash 自身语义：POST /pull 的小控制体照常哈希；其它 method/path
+// controlBodyHash 自身语义：白名单的小控制体照常哈希；其它 method/path
 // 一律空（无论 body 多小、GetBody 是否存在）。
-func TestHardeningControlBodyHashOnlyPull(t *testing.T) {
+func TestHardeningControlBodyHashScopedControlPaths(t *testing.T) {
 	mk := func(method, path string, body []byte) *http.Request {
 		var r io.Reader
 		if body != nil {
@@ -425,6 +425,9 @@ func TestHardeningControlBodyHashOnlyPull(t *testing.T) {
 	if got, err := controlBodyHash(mk(http.MethodPost, "/pull", []byte(`{"a":1}`))); err != nil || got != sha256Hex([]byte(`{"a":1}`)) {
 		t.Fatalf("POST /pull hash = %q %v, want sha256 of control body", got, err)
 	}
+	if got, err := controlBodyHash(mk(http.MethodPost, "/transfer-probe", []byte(`{"target_id":2}`))); err != nil || got != sha256Hex([]byte(`{"target_id":2}`)) {
+		t.Fatalf("POST /transfer-probe hash = %q %v, want sha256 of control body", got, err)
+	}
 	for _, tc := range []struct {
 		method, path string
 		body         []byte
@@ -435,6 +438,8 @@ func TestHardeningControlBodyHashOnlyPull(t *testing.T) {
 		{http.MethodDelete, "/objects/5", nil},
 		{http.MethodPost, "/verify/5", []byte(`{"a":1}`)},
 		{http.MethodPost, "/pull/", []byte(`{"a":1}`)},
+		{http.MethodPost, "/transfer-probe/", []byte(`{"a":1}`)},
+		{http.MethodGet, "/transfer-probe", []byte(`{"a":1}`)},
 	} {
 		if got, err := controlBodyHash(mk(tc.method, tc.path, tc.body)); err != nil || got != "" {
 			t.Fatalf("%s %s hash = %q %v, want empty", tc.method, tc.path, got, err)

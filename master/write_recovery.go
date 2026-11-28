@@ -1,6 +1,8 @@
 package master
 
 import (
+	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -9,6 +11,7 @@ import (
 
 	"atoll/internal/scheduler"
 	"atoll/master/meta"
+	"atoll/pkg/peerhttp"
 	"atoll/pkg/types"
 )
 
@@ -105,10 +108,15 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		s.writeChunkResponse(w, old, current)
 		return
 	}
-	pathOnly := len(req.AvoidPaths) > 0
+	pathOnly := len(req.AvoidPaths) == 1 && req.AvoidPaths[0] == string(peerhttp.PathDirect)
 	if pathOnly && old.Transfer == nil {
 		writePlanningMetaError(w, meta.ErrWritePlanConflict)
 		return
+	}
+	if pathOnly {
+		log.Printf("write path recovery probe requested")
+		s.probeRecoveryCircuit(r.Context(), old)
+		now = time.Now()
 	}
 	snapshot, err := s.store.AutonomySnapshot()
 	if err != nil {
@@ -174,11 +182,28 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		for _, id := range old.Confirmations {
 			confirmations = append(confirmations, strconv.FormatUint(id, 10))
 		}
-		decision, err = scheduler.PlanWriteRecoveryExactAt(&world, obj, len(old.Layout.Nodes), confirmations, retained, now)
+		completed := make([]string, 0, len(done))
+		for _, id := range done {
+			completed = append(completed, strconv.FormatUint(id, 10))
+		}
+		states := make([]string, 0, len(world.Nodes))
+		for _, n := range world.Nodes {
+			free, ok := scheduler.FreeBytes(n)
+			states = append(states, fmt.Sprintf("%s/online=%t/free=%d/capacity=%t", n.ID, n.Online, free, ok))
+		}
+		log.Printf("write path recovery snapshot nodes=%v retained=%v confirmations=%v completed=%v size=%d", states, retained, confirmations, completed, old.Object.StoredSize)
+		decision, err = scheduler.PlanWriteRecoveryExactAt(&world, obj, len(old.Layout.Nodes), confirmations, retained, completed, now)
 	} else {
 		decision, err = scheduler.PlanWriteRecoveryAt(&world, obj, len(old.Layout.Nodes), old.RequiredConfirmations, retained, now)
 	}
 	if err != nil || decision.Status != scheduler.StatusPlanProposed || decision.Plan == nil {
+		if pathOnly {
+			links := make([]string, 0, len(world.Network.Links))
+			for _, link := range world.Network.Links {
+				links = append(links, fmt.Sprintf("%s>%s/%s/available=%t/throughput=%d", link.From, link.To, link.Path, link.Available, link.ThroughputBPS))
+			}
+			log.Printf("write path recovery no feasible: err=%v status=%s done=%v reasons=%v links=%v", err, decision.Status, done, decision.Reasons, links)
+		}
 		writePlanningMetaError(w, meta.ErrWriteNoFeasible)
 		return
 	}
@@ -198,7 +223,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		for _, leg := range choice.Transfer.Legs {
-			if leg.Path == req.AvoidPaths[0] {
+			if leg.Path == req.AvoidPaths[0] || types.ContainsUint64(done, leg.ToNodeID) {
 				writePlanningMetaError(w, meta.ErrWritePlanConflict)
 				return
 			}
@@ -212,6 +237,9 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 	}
 	sort.Slice(excluded, func(i, j int) bool { return excluded[i] < excluded[j] })
 	choice.Recovery = &types.WriteRecovery{Epoch: choice.Layout.Epoch, Attempts: old.Recovery.Attempts + 1, HardUntil: old.Recovery.HardUntil, Excluded: excluded, OperationID: req.OpID, RequestHash: meta.RecoveryRequestHash(req), FailedNodes: append([]uint64(nil), req.FailedNodes...), AvoidPaths: append([]string(nil), req.AvoidPaths...)}
+	if pathOnly {
+		choice.Recovery.CompletedNodes = append([]uint64(nil), done...)
+	}
 	if choice.Transfer != nil {
 		choice.Transfer.ExpiresAt = old.Recovery.HardUntil
 	}

@@ -111,6 +111,35 @@ func TestValidateRecoveredWritePlanPathOnly(t *testing.T) {
 	}
 }
 
+func TestValidateRecoveredWritePlanSkipsOnlyActualCompleted(t *testing.T) {
+	old, next, req := recoveredPathPlanPairForTest()
+	next.Recovery.CompletedNodes = []uint64{1}
+	next.Transfer.UploadTargets = []uint64{2}
+	next.Transfer.Legs = []types.WriteTransferLeg{{ToNodeID: 2, Path: "circuit", BPS: 1}}
+	if err := validateRecoveredWritePlanWithCompleted(old, next, req, true, []uint64{1}); err != nil {
+		t.Fatalf("completed source was forced into recovery: %v", err)
+	}
+	for _, edit := range []func(*types.WriteChunkPlan){
+		func(p *types.WriteChunkPlan) { p.Recovery.CompletedNodes = nil },
+		func(p *types.WriteChunkPlan) { p.Recovery.CompletedNodes = []uint64{2} },
+		func(p *types.WriteChunkPlan) {
+			p.Transfer.Legs = append(p.Transfer.Legs, types.WriteTransferLeg{FromNodeID: 2, ToNodeID: 1, Path: "circuit", BPS: 1})
+		},
+	} {
+		bad := next
+		r := *next.Recovery
+		r.CompletedNodes = append([]uint64(nil), next.Recovery.CompletedNodes...)
+		bad.Recovery = &r
+		transfer := *next.Transfer
+		transfer.Legs = append([]types.WriteTransferLeg(nil), next.Transfer.Legs...)
+		bad.Transfer = &transfer
+		edit(&bad)
+		if err := validateRecoveredWritePlanWithCompleted(old, bad, req, true, []uint64{1}); err == nil {
+			t.Fatal("mismatched completed recovery accepted")
+		}
+	}
+}
+
 func TestValidateRecoveredWritePlanLegacyFailureSet(t *testing.T) {
 	old, next, req := recoveredPathPlanPairForTest()
 	req.AvoidPaths = nil
