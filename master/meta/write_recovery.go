@@ -50,7 +50,8 @@ func RecoveryRequestHash(req types.RecoverWriteChunkRequest) string {
 		OpID          string   `json:"op_id"`
 		FailedNodes   []uint64 `json:"failed_nodes"`
 		AvoidPaths    []string `json:"avoid_paths,omitempty"`
-	}{WriteBinding: req.WriteBinding, Index: req.Index, ExpectedEpoch: req.ExpectedEpoch, OpID: req.OpID, FailedNodes: append([]uint64(nil), req.FailedNodes...), AvoidPaths: append([]string(nil), req.AvoidPaths...)}
+		RetryShards   bool     `json:"retry_shards,omitempty"`
+	}{WriteBinding: req.WriteBinding, Index: req.Index, ExpectedEpoch: req.ExpectedEpoch, OpID: req.OpID, FailedNodes: append([]uint64(nil), req.FailedNodes...), AvoidPaths: append([]string(nil), req.AvoidPaths...), RetryShards: req.RetryShards}
 	sort.Slice(identity.FailedNodes, func(i, j int) bool { return identity.FailedNodes[i] < identity.FailedNodes[j] })
 	sort.Strings(identity.AvoidPaths)
 	raw, _ := json.Marshal(identity)
@@ -68,7 +69,13 @@ func normalizeRecoveryRequest(req types.RecoverWriteChunkRequest) types.RecoverW
 }
 
 func validRecoveryRequest(req types.RecoverWriteChunkRequest) bool {
-	if req.Index < 0 || req.Index >= types.MaxChunksPerFile || req.ExpectedEpoch == 0 || !validRecoveryOp(req.OpID) || len(req.FailedNodes) > 32 || len(req.FailedNodes) == 0 && len(req.AvoidPaths) == 0 || len(req.FailedNodes) > 0 && len(req.AvoidPaths) > 0 || !types.ValidRecoveryAvoidPaths(req.AvoidPaths) {
+	causes := 0
+	for _, present := range []bool{len(req.FailedNodes) > 0, len(req.AvoidPaths) > 0, req.RetryShards} {
+		if present {
+			causes++
+		}
+	}
+	if req.Index < 0 || req.Index >= types.MaxChunksPerFile || req.ExpectedEpoch == 0 || !validRecoveryOp(req.OpID) || len(req.FailedNodes) > 32 || causes != 1 || !types.ValidRecoveryAvoidPaths(req.AvoidPaths) {
 		return false
 	}
 	seen := map[uint64]bool{}
@@ -99,7 +106,7 @@ func recoveryChunk(rec plannedWriteRecord, in types.Inode, index int) (types.Wri
 // A lost recovery response replays the same epoch; it never consumes another attempt.
 func checkRecoveryRequest(req types.RecoverWriteChunkRequest, plan types.WriteChunkPlan, now time.Time) (bool, error) {
 	req = normalizeRecoveryRequest(req)
-	if !validRecoveryRequest(req) || plan.Recovery == nil || len(req.AvoidPaths) > 0 && plan.Transfer == nil {
+	if !validRecoveryRequest(req) || plan.Recovery == nil || (len(req.AvoidPaths) > 0 || req.RetryShards) && plan.Transfer == nil || req.RetryShards && plan.Recovery.Shards == nil {
 		return false, ErrWritePlanConflict
 	}
 	r := plan.Recovery
@@ -196,21 +203,29 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 		if !sameRecoveryPlan(old, previous) || profileRevision != profileRevisionTx(w.tx) {
 			return ErrWritePlanConflict
 		}
-		if len(req.AvoidPaths) > 0 {
+		if len(req.AvoidPaths) > 0 || req.RetryShards {
 			var completed []uint64
 			for _, id := range chunk.Done {
 				if !types.ContainsUint64(chunk.Suspect, id) {
 					completed = append(completed, id)
 				}
 			}
-			if choice.Recovery == nil || !types.SameUint64Set(choice.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(choice.Confirmations, old.Confirmations) || choice.RequiredConfirmations != old.RequiredConfirmations || !reflect.DeepEqual(choice.Recovery.AvoidPaths, req.AvoidPaths) {
+			expectedAvoid := req.AvoidPaths
+			if req.RetryShards {
+				expectedAvoid = old.Recovery.AvoidPaths
+			}
+			if choice.Recovery == nil || !types.SameUint64Set(choice.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(choice.Confirmations, old.Confirmations) || choice.RequiredConfirmations != old.RequiredConfirmations || !reflect.DeepEqual(choice.Recovery.AvoidPaths, expectedAvoid) {
 				return ErrWritePlanConflict
 			}
 			if !types.SameUint64Set(choice.Recovery.CompletedNodes, completed) {
 				return ErrWriteRecoveryRetry
 			}
 		}
-		if choice.Index != old.Index || choice.Object != old.Object || choice.RequiredConfirmations < old.RequiredConfirmations || len(choice.Layout.Nodes) < len(old.Layout.Nodes) || choice.Layout.Epoch != old.Layout.Epoch+1 || choice.Recovery == nil || choice.Recovery.Epoch != choice.Layout.Epoch || choice.Recovery.Attempts != old.Recovery.Attempts+1 || !choice.Recovery.HardUntil.Equal(old.Recovery.HardUntil) || choice.Recovery.OperationID != req.OpID || choice.Recovery.RequestHash != RecoveryRequestHash(req) || !reflect.DeepEqual(choice.Recovery.Excluded, expectedRecoveryExclusions(old, choice, req.FailedNodes)) || !reflect.DeepEqual(choice.Recovery.FailedNodes, req.FailedNodes) || !reflect.DeepEqual(choice.Recovery.AvoidPaths, req.AvoidPaths) {
+		expectedAvoid := req.AvoidPaths
+		if req.RetryShards {
+			expectedAvoid = old.Recovery.AvoidPaths
+		}
+		if choice.Index != old.Index || choice.Object != old.Object || choice.RequiredConfirmations < old.RequiredConfirmations || len(choice.Layout.Nodes) < len(old.Layout.Nodes) || choice.Layout.Epoch != old.Layout.Epoch+1 || choice.Recovery == nil || choice.Recovery.Epoch != choice.Layout.Epoch || choice.Recovery.Attempts != old.Recovery.Attempts+1 || !choice.Recovery.HardUntil.Equal(old.Recovery.HardUntil) || choice.Recovery.OperationID != req.OpID || choice.Recovery.RequestHash != RecoveryRequestHash(req) || !reflect.DeepEqual(choice.Recovery.Excluded, expectedRecoveryExclusions(old, choice, req.FailedNodes)) || !reflect.DeepEqual(choice.Recovery.FailedNodes, req.FailedNodes) || !reflect.DeepEqual(choice.Recovery.AvoidPaths, expectedAvoid) || choice.Recovery.RetryShards != req.RetryShards {
 			return ErrWritePlanConflict
 		}
 		geometry := types.PlanWriteChunkRequest{WriteBinding: req.WriteBinding, Index: req.Index, LogicalSize: old.Object.LogicalSize, StoredSize: old.Object.StoredSize, Encoding: old.Object.Encoding, Checksum: old.Object.Checksum}
@@ -226,8 +241,11 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 					return ErrWriteRecoveryRetry
 				}
 				// 进度计数不能证明任意 range 覆盖；非客户端来源必须已完成整对象校验。
-				if leg.FromNodeID != 0 && (!types.ContainsUint64(chunk.Done, leg.FromNodeID) || types.ContainsUint64(chunk.Suspect, leg.FromNodeID)) {
-					return ErrWritePlanConflict
+				if leg.FromNodeID != 0 {
+					complete := types.ContainsUint64(chunk.Done, leg.FromNodeID) && !types.ContainsUint64(chunk.Suspect, leg.FromNodeID)
+					if complete && leg.SourceEpoch != 0 || !complete && (leg.SourceEpoch == 0 || leg.SourceEpoch > old.Layout.Epoch || !writeShardCoverageTx(w.tx, old.Object.ID, leg.FromNodeID, leg.SourceEpoch, leg.Offset, leg.Size)) {
+						return ErrWritePlanConflict
+					}
 				}
 			}
 		}

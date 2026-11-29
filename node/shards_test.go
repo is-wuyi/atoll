@@ -9,31 +9,49 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"atoll/pkg/access"
 	"atoll/pkg/types"
 )
 
 type shardNodeFixture struct {
-	node     *Node
-	server   *httptest.Server
-	objectID uint64
-	done     *atomic.Int64
-	plan     types.ReplicationPlan
+	node      *Node
+	server    *httptest.Server
+	masterURL string
+	objectID  uint64
+	done      *atomic.Int64
+	proofs    *atomic.Int64
+	failures  *atomic.Int64
+	planMu    sync.RWMutex
+	plan      types.ReplicationPlan
 }
 
 func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 	t.Helper()
 	objectID := uint64(types.StagingInodeBase<<8 + 17)
-	f := &shardNodeFixture{objectID: objectID, done: &atomic.Int64{}}
+	f := &shardNodeFixture{objectID: objectID, done: &atomic.Int64{}, proofs: &atomic.Int64{}, failures: &atomic.Int64{}}
 	expires := time.Now().Add(time.Minute)
 	f.plan = types.ReplicationPlan{Protocol: types.WriteIntegrityProtocol, Object: types.ObjectIntegrity{ObjectID: objectID, Size: int64(len(data)), ChecksumKnown: true, Checksum: types.CRC32C(data), Replicas: []uint64{1}, WriteEpoch: 2}, WriteTransfer: &types.WriteTransferPlan{UploadTargets: []uint64{1}, ExpiresAt: expires, Legs: []types.WriteTransferLeg{{ToNodeID: 1, Path: "circuit", BPS: 100}}}, WriteShards: &types.WriteShardPlan{Version: types.WriteShardRecoveryVersion, ExpiresAt: expires, EstimatedSeconds: 1, Legs: []types.WriteShardLeg{{FromNodeID: 0, ToNodeID: 1, Offset: 0, Size: 4, Path: "circuit", BPS: 100}, {FromNodeID: 0, ToNodeID: 1, Offset: 4, Size: 4, Path: "circuit", BPS: 100}}}}
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/files/replication":
+			f.planMu.RLock()
 			_ = json.NewEncoder(w).Encode(f.plan)
+			f.planMu.RUnlock()
+		case "/files/writes/shards":
+			var report types.WriteShardCoverageReport
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.ObjectID != objectID || report.NodeID != 1 || len(report.Ranges)+len(report.FailedSources) == 0 {
+				t.Errorf("invalid shard proof: %+v %v", report, err)
+			}
+			f.proofs.Add(1)
+			if len(report.FailedSources) > 0 {
+				f.failures.Add(1)
+			}
+			_, _ = io.WriteString(w, `{"recorded":true}`)
 		case "/files/replicated/verified":
 			f.done.Add(1)
 			_, _ = io.WriteString(w, `{"marked":true}`)
@@ -42,6 +60,7 @@ func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 		}
 	}))
 	t.Cleanup(master.Close)
+	f.masterURL = master.URL
 	n := New(t.TempDir(), master.URL, "", 1<<30)
 	if err := n.ConfigureTransferBudget(types.TransferBudget{UploadBPS: 1000, DownloadBPS: 1000, MaxConcurrent: 4}); err != nil {
 		t.Fatal(err)
@@ -51,6 +70,28 @@ func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 	f.server = httptest.NewServer(n.Handler())
 	t.Cleanup(f.server.Close)
 	return f
+}
+
+func (f *shardNodeFixture) updatePlan(update func()) {
+	f.planMu.Lock()
+	update()
+	f.planMu.Unlock()
+}
+
+func (f *shardNodeFixture) restart(t *testing.T) {
+	t.Helper()
+	f.server.Close()
+	n := New(f.node.DataDirForTest(), f.masterURL, "", 1<<30)
+	if err := n.ConfigureTransferBudget(types.TransferBudget{UploadBPS: 1000, DownloadBPS: 1000, MaxConcurrent: 4}); err != nil {
+		t.Fatal(err)
+	}
+	n.SetNodeIDForTest(1)
+	if err := n.InitUsedBytes(); err != nil {
+		t.Fatal(err)
+	}
+	f.node = n
+	f.server = httptest.NewServer(n.Handler())
+	t.Cleanup(f.server.Close)
 }
 
 func (f *shardNodeFixture) put(t *testing.T, offset, size, total int64, body []byte, epoch uint64) (int, string) {
@@ -94,6 +135,94 @@ func TestShardPutPublishesOnlyAfterCompleteCoverage(t *testing.T) {
 	content, err := os.ReadFile(f.node.objectPath(f.objectID))
 	if err != nil || !bytes.Equal(content, data) || f.done.Load() != 1 {
 		t.Fatalf("published content=%q done=%d err=%v", content, f.done.Load(), err)
+	}
+}
+
+func TestShardPutResumesDurableStageAfterRestart(t *testing.T) {
+	data := []byte("abcdefgh")
+	f := newShardNodeFixture(t, data)
+	if code, _ := f.put(t, 0, 4, 8, data[:4], 2); code != http.StatusPartialContent {
+		t.Fatalf("initial partial status=%d", code)
+	}
+	f.restart(t)
+	if f.objectExists() || f.done.Load() != 0 || f.node.inflightForTest() != 4 {
+		t.Fatalf("restart did not reconcile staging: object=%t done=%d inflight=%d", f.objectExists(), f.done.Load(), f.node.inflightForTest())
+	}
+	if code, body := f.put(t, 4, 4, 8, data[4:], 2); code != http.StatusCreated {
+		t.Fatalf("resumed completion status=%d body=%s", code, body)
+	}
+	content, err := os.ReadFile(f.node.objectPath(f.objectID))
+	if err != nil || !bytes.Equal(content, data) || f.done.Load() != 1 || f.node.inflightForTest() != 0 {
+		t.Fatalf("resumed content=%q done=%d inflight=%d err=%v", content, f.done.Load(), f.node.inflightForTest(), err)
+	}
+	if _, err := os.Stat(f.node.shardStageDir(f.objectID, 2)); !os.IsNotExist(err) {
+		t.Fatalf("published staging was not removed: %v", err)
+	}
+}
+
+func TestShardSourceServesOnlyAssignedPersistedEpoch(t *testing.T) {
+	f := newShardNodeFixture(t, []byte("abcdefgh"))
+	if code, _ := f.put(t, 0, 4, 8, []byte("abcd"), 2); code != http.StatusPartialContent {
+		t.Fatalf("initial partial status=%d", code)
+	}
+	f.restart(t)
+	f.updatePlan(func() {
+		f.plan.Object.WriteEpoch = 3
+		f.plan.WriteShards.Legs = []types.WriteShardLeg{{FromNodeID: 1, ToNodeID: 2, Offset: 0, Size: 4, Path: "circuit", BPS: 100, SourceEpoch: 2}}
+	})
+	for _, test := range []struct {
+		name        string
+		rangeHeader string
+		want        int
+		body        string
+	}{
+		{name: "assigned", rangeHeader: "bytes=0-3", want: http.StatusPartialContent, body: "abcd"},
+		{name: "unassigned", rangeHeader: "bytes=4-7", want: http.StatusForbidden},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/objects/%d", f.server.URL, f.objectID), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", test.rangeHeader)
+			req.Header.Set(types.WriteEpochHeader, "3")
+			req.Header.Set(types.WriteShardSourceHeader, "2")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != test.want || test.body != "" && string(body) != test.body {
+				t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+			}
+		})
+	}
+	if f.proofs.Load() == 0 {
+		t.Fatal("persisted shard was not attested")
+	}
+}
+
+func TestShardStageDoesNotMixEpochs(t *testing.T) {
+	f := newShardNodeFixture(t, []byte("abcdefgh"))
+	if code, _ := f.put(t, 0, 4, 8, []byte("abcd"), 2); code != http.StatusPartialContent {
+		t.Fatalf("initial partial status=%d", code)
+	}
+	f.restart(t)
+	next := []byte("ijklmnop")
+	f.updatePlan(func() {
+		f.plan.Object.WriteEpoch = 3
+		f.plan.Object.Checksum = types.CRC32C(next)
+	})
+	if code, _ := f.put(t, 0, 4, 8, next[:4], 3); code != http.StatusPartialContent {
+		t.Fatalf("new epoch partial status=%d", code)
+	}
+	if code, body := f.put(t, 4, 4, 8, next[4:], 3); code != http.StatusCreated {
+		t.Fatalf("new epoch completion status=%d body=%s", code, body)
+	}
+	content, err := os.ReadFile(f.node.objectPath(f.objectID))
+	if err != nil || !bytes.Equal(content, next) {
+		t.Fatalf("epochs were mixed: content=%q err=%v", content, err)
 	}
 }
 
@@ -168,9 +297,11 @@ func TestShardPullCompletesDoneSource(t *testing.T) {
 	}))
 	defer source.Close()
 	f := newShardNodeFixture(t, data)
-	f.plan.Object.Replicas = []uint64{1, 2}
-	f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
-	f.plan.WriteShards.Legs[1].FromNodeID = 2
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		f.plan.WriteShards.Legs[1].FromNodeID = 2
+	})
 	if code, _ := f.put(t, 0, 4, 8, data[:4], 2); code != http.StatusPartialContent {
 		t.Fatalf("client partial status=%d", code)
 	}
@@ -184,6 +315,194 @@ func TestShardPullCompletesDoneSource(t *testing.T) {
 	content, err := os.ReadFile(f.node.objectPath(f.objectID))
 	if err != nil || !bytes.Equal(content, data) {
 		t.Fatalf("done-source content=%q err=%v", content, err)
+	}
+}
+
+func TestShardPullRetriesDoneSource(t *testing.T) {
+	data := []byte("abcdefgh")
+	var calls atomic.Int64
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			http.Error(w, "invalid range", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[start : end+1])
+	}))
+	defer source.Close()
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		f.plan.WriteShards.Legs[1].FromNodeID = 2
+	})
+	if code, _ := f.put(t, 0, 4, 8, data[:4], 2); code != http.StatusPartialContent {
+		t.Fatalf("client partial status=%d", code)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for !f.objectExists() || f.done.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("temporary done-source failure was not retried")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("source calls=%d want=2", calls.Load())
+	}
+}
+
+func TestShardPullReportsFailedSourceAfterBoundedAttempts(t *testing.T) {
+	data := []byte("abcdefgh")
+	var calls atomic.Int64
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer source.Close()
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		f.plan.WriteShards.Legs[1].FromNodeID = 2
+	})
+	if code, _ := f.put(t, 0, 4, 8, data[:4], 2); code != http.StatusPartialContent {
+		t.Fatalf("client partial status=%d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.failures.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("failed source was not reported")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() != 3 || f.objectExists() {
+		t.Fatalf("unbounded retry or partial publication: calls=%d object=%t", calls.Load(), f.objectExists())
+	}
+}
+
+func TestShardPullNewEpochCancelsOldSource(t *testing.T) {
+	data := []byte("abcdefgh")
+	started := make(chan int, 4)
+	canceled := make(chan int, 4)
+	var calls atomic.Int64
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := int(calls.Add(1))
+		started <- id
+		<-r.Context().Done()
+		canceled <- id
+	}))
+	defer source.Close()
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		f.plan.WriteShards.Legs[1].FromNodeID = 2
+	})
+	if code, _ := f.put(t, 0, 4, 8, data[:4], 2); code != http.StatusPartialContent {
+		t.Fatalf("initial partial status=%d", code)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("old source did not start")
+	}
+	f.updatePlan(func() { f.plan.Object.WriteEpoch = 3 })
+	if code, _ := f.put(t, 0, 4, 8, data[:4], 3); code != http.StatusPartialContent {
+		t.Fatalf("new epoch partial status=%d", code)
+	}
+	select {
+	case id := <-canceled:
+		if id != 1 {
+			t.Fatalf("canceled request=%d want=1", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old source was not canceled by the new epoch")
+	}
+	if f.objectExists() {
+		t.Fatal("blocked sources published an object")
+	}
+}
+
+func TestShardPullNotificationStartsRemoteOnlyPlan(t *testing.T) {
+	data := []byte("abcdefgh")
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			http.Error(w, "invalid range", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[start : end+1])
+	}))
+	defer source.Close()
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		for i := range f.plan.WriteShards.Legs {
+			f.plan.WriteShards.Legs[i].FromNodeID = 2
+		}
+	})
+	req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/objects/%d", f.server.URL, f.objectID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(types.WriteEpochHeader, "2")
+	req.Header.Set(types.WriteShardPullHeader, "true")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("pull notification status=%d", resp.StatusCode)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.objectExists() || f.done.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("remote-only plan did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestShardRetirementRemovesStagingAndRejectsLateWrite(t *testing.T) {
+	f := newShardNodeFixture(t, []byte("abcdefgh"))
+	if code, _ := f.put(t, 0, 4, 8, []byte("abcd"), 2); code != http.StatusPartialContent {
+		t.Fatalf("initial partial status=%d", code)
+	}
+	retirement := retireTestReq(f.objectID, retireTestAtt1, 8)
+	retirement.NodeID = 1
+	raw, err := json.Marshal(retirement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/retire/%d", f.server.URL, f.objectID), bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(access.PlanHeader, retirement.FenceID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || f.node.inflightForTest() != 0 {
+		t.Fatalf("retirement status=%d inflight=%d body=%s", resp.StatusCode, f.node.inflightForTest(), retireBody)
+	}
+	if _, err := os.Stat(f.node.shardStageDir(f.objectID, 2)); !os.IsNotExist(err) {
+		t.Fatalf("retired staging survived: %v", err)
+	}
+	if code, _ := f.put(t, 4, 4, 8, []byte("efgh"), 2); code != http.StatusConflict {
+		t.Fatalf("late shard write status=%d", code)
 	}
 }
 

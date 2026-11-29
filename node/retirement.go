@@ -243,6 +243,9 @@ func (n *Node) handleRetirement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	receipt, err := n.retireObject(req)
+	if err == nil {
+		err = n.removeShardStages(id)
+	}
 	if errors.Is(err, errRetirementPending) {
 		httpError(w, http.StatusAccepted, err.Error())
 		return

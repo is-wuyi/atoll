@@ -1,5 +1,13 @@
 # 内置 P2P：分阶段本地、Linux CI 与隔离公网验收
 
+## 多源分片恢复 L2 执行闭环（2026-11-30）
+
+本批实现 `write-shard-recovery-v1` 的真实执行器：客户端与 Done-source 向 pending 目标提供不同 Range，私有磁盘 staging 绑定对象/epoch/总长度/CRC，完整覆盖后仍经完整 CRC、WriteEpoch fence 和原子发布。重复 Range 幂等，冲突、重叠、跨 epoch 混用和未授权来源拒绝；分片计入容量预留，重启对账，完整发布或退休回收。没有客户端分片的目标通过既有 `PUT /objects` 授权通道启动拉取。
+
+节点对实际落盘 Range 独立上报内容证明，Master 经 WAL 持久化；部分来源腿绑定 `SourceEpoch`，活性 `Bytes` 不能替代覆盖证明。Done-source 拉取最多三次，失败有界上报；`retry_shards` 在相同 layout、confirmations、RequiredConfirmations 和 HardUntil 下生成新 epoch，排除上一轮失败来源而不排除健康目标。新 epoch 会取消旧 source 上下文，避免晚到执行继续占用预算。
+
+真实组件测试覆盖客户端与 Done-source 分片补全、重启后续传、纯远端供货通知、来源失败三次后重分配、Range 证明重放与冲突、退休清理及旧 epoch 取消。该证据限定为本地 L2；没有首传 swarm、指定 NAS 的 L3、持续慢链路吞吐或默认自治结论。最终测试退出码与提交信息记录于 `PROGRESS.md`，不把某次系统构建被杀或中间竞态失败擦除。
+
 ## 同布局慢路径恢复限定 L3（2026-11-29）
 
 提交 `990d95c86beca0881eeeda8853597013871f39f9` 补齐 `write-path-recovery-v1` 的按需 circuit probe、真实 Done 快照和 post-probe 规划时间。延迟 1.5 秒的 probe 回归在旧实现上稳定复现 `invalid directional link observation`/422，刷新 probe 后 `now` 通过；没有放宽未来观测校验、生产超时、AEAD 或确认条件。全部 23 个根模块包分组 race 通过，`go vet ./...` 通过。

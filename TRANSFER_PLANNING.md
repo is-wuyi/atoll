@@ -21,9 +21,11 @@
 
 `write-shard-recovery-v1` 增加可选的 `Recovery.Shards` 替代计划，旧 `Transfer.Legs` 与请求哈希保持不变。plain 按 64 KiB 分片，AEAD 按完整 record 分片；同一 pending 目标可从客户端和多个已验证来源并行接收不重叠区间，Done 节点可供货但不能成为重复写入目标。scheduler 与 types 独立重算完整覆盖、路径、上下行/中继预算和连接数；同一 `(source,target,path)` 上的 range 复用一条流水线连接，不按分片数增加连接。`EstimatedSeconds` 随计划持久化，并不得超过剩余租约。存在 Shards 时 Master 按分片替代计划计账，不与 legacy Transfer 重复预留。
 
-计划与持久化契约已完成。`VerifiedShardCoverage` 是 planner 的显式输入，不是节点活性进度证明；事务中只接受客户端和当前真实 Done、非 Suspect 来源。
+`VerifiedShardCoverage` 是 planner 的显式输入，不是节点活性进度证明。节点在分片持久化后单独上报对象、节点、epoch、精确 range 与 range CRC，Master 经 WAL 保存并校验分配关系；同 range 重放必须一致。部分来源腿携带 `SourceEpoch`，恢复事务只接受当前真实 Done、非 Suspect 来源，或与持久证明精确匹配的部分来源。失败来源记录只影响后续可调度性，不撤销真实 Done，也不等同于内容损坏。
 
-执行层已加入第一批真实 range 能力：客户端按 Shards 拉取并组装来源区间，节点通过 `ReplicationPlan.WriteShards` 接收授权范围，Range PUT 写入私有 staging，Done-source 通过现有 secure peer transport 拉取其他区间。重复 range 必须内容一致，重叠或不同内容拒绝，普通 `Recovery == nil` 计划不携带 Shards。只有完整覆盖并通过现有 CRC/原子发布路径后才返回 201 和上报 Done；部分写入返回 206，不能直接成为确认回执。handler 特性协商、更多来源与真实 range 证明回填仍属 #5 后续工作，不能据此宣称完整 swarm 已完成。
+执行层通过 `ReplicationPlan.WriteShards` 接收授权范围，Range PUT 以不可覆盖的分片文件写入私有磁盘 staging，manifest 绑定对象、epoch、总长度和 CRC。重复 range 必须内容一致，重叠、不同内容和跨 epoch 混用拒绝；普通 `Recovery == nil` 计划不携带 Shards。新分片计入本地容量预留，重启按磁盘对账，完整发布或对象退休回收 staging。节点逐文件流式组装，不在内存中再保存一整份对象；只有完整覆盖并通过现有 CRC、WriteEpoch fence 和原子发布路径后才返回 201 和上报 Done，部分写入返回 206。
+
+Done-source 与已证明部分来源通过现有 secure peer transport 提供 Range；来源请求同时匹配当前计划、来源节点、SourceEpoch 和精确区间。同一来源最多三次拉取尝试，耗尽有界上报失败；客户端停滞时以 `retry_shards` 请求同 layout/confirmations/HardUntil 的新 epoch，planner 排除失败来源，不把目标误判为失败节点。没有客户端分片的目标通过已有 `PUT /objects` 授权通道收到拉取通知。该闭环仍属于恢复场景，不是首传 swarm 或公开 BT 发现。
 
 ## 网络观测与预算
 
@@ -41,7 +43,7 @@ CLI 的节点、客户端 put 和 mount 支持 `-upload-bps`、`-download-bps`�
 
 ## 多源协作补副本
 
-仍是一块不可变对象一份保护计划，不改变既有容量预留和退隐契约。不同块的复制任务可把来源分散到多个已校验副本节点；目标并发接收不同块后，各块分别完成整对象 CRC、临时文件同步、原子发布和目录同步，再由目标自己上报。
+仍是一块不可变对象一份保护计划，不改变既有布局、确认和退隐契约。恢复任务可把同一对象的授权区间分散到客户端与多个已校验来源；目标并发接收不同分片后，完成整对象 CRC、临时文件同步、原子发布和目录同步，再由目标自己上报。
 
 来源、上下行分配和租约在 claim 事务内持久保存。活跃任务按来源上行与目标下行分别核算；首任务不能占满全部目标预算阻止其他来源。来源失效必须先结束旧尝试，再经新有效租约重新分配，不在执行器内偷偷换掉绑定来源。完成文件的副本布局仍按实际块表描述，不虚称一半数据已是一个完整副本。
 
@@ -55,9 +57,9 @@ CLI 的节点、客户端 put 和 mount 支持 `-upload-bps`、`-download-bps`�
 
 强制 circuit 的已保留计划不在 payload 中盲目切换路径。客户端 circuit 观测缓存缩短为至多 3 秒，节点 circuit 结果在 3 秒后可参与下一次现有心跳探测；direct、普通 HTTPS、失败/unknown 仍走原期限。后续探测继续使用 normal direct-first 策略，只有真实 direct 观测才能让新计划切回，NAT 持续失败时仍如实保留 circuit。
 
-路径恢复解决的是有界安全换路，不保证节省流量或提速。当前恢复规划可让客户端经 circuit 向未完成副本重新上传完整对象，尚未利用已完成副本作为 circuit 数据源；普通读取也没有同等的慢路径恢复。连续并发、持续慢链路和跨 Client 性能仍需单独验收。
+路径恢复解决的是有界安全换路，不保证节省流量或提速。恢复规划可让客户端、Done-source 和具有持久 range 证明的部分来源共同供货；普通读取没有同等的慢路径恢复。连续并发、持续慢链路和跨 Client 性能仍需单独验收。
 
-第一版按现有不可变块分工。没有单对象内部的 Range 拼装，没有 EC/COW 编码器，也不是 BitTorrent 公开 swarm。小对象仍可单源，不为并行制造重复流量。
+恢复场景已有单对象内部的 Range 拼装；首传仍按现有不可变块分工，尚未把同一模型扩展到首传 swarm。没有 EC/COW 编码器，也不是 BitTorrent 公开 swarm。小对象仍可单源，不为并行制造重复流量。
 
 ## HTTPS-over-peer 接缝
 
@@ -77,7 +79,7 @@ CLI 的节点、客户端 put 和 mount 支持 `-upload-bps`、`-download-bps`�
 
 | 参考机制 | 本批对应验收要求 |
 | --- | --- |
-| BitTorrent 的分片、多来源、未完成任务重分配 | 不同不可变块分工，慢/断源不能带来重复确认或半对象发布；不引入公开发现协议 |
+| BitTorrent 的分片、多来源、未完成任务重分配 | 恢复对象可按授权 range 多源供货，失败源经新 epoch 重分配；慢/断源不能带来重复确认或半对象发布，不引入公开发现协议 |
 | Tahoe-LAFS 的不可信存储与内容完整性边界 | 只复制密文，节点不取得内容密钥；CRC 是故障检测，不当作恶意节点持有证明 |
 | Storj/Sia 的端点资源与修复约束 | 节点预算、明确来源、有效租约和真实目标回执，不把预测当持久确认 |
 | Syncthing 的块级协作与版本边界 | 来源必须属于当前不可变对象/版本，不能混旧版本补齐新内容 |

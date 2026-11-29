@@ -34,6 +34,10 @@ func supportsWritePathRecovery(r *http.Request) bool {
 	return supportsFeature(r, types.WritePathRecoveryFeature)
 }
 
+func (s *Server) supportsWriteShardRecovery(r *http.Request) bool {
+	return s.shardRecoveryEnabled() && supportsFeature(r, types.WriteShardRecoveryFeature)
+}
+
 func writeRecoveryExclusions(plan types.WriteChunkPlan, failed []uint64) []uint64 {
 	out := append([]uint64(nil), plan.Recovery.Excluded...)
 	for _, id := range failed {
@@ -85,8 +89,8 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		writePlanningError(w, http.StatusBadRequest, "invalid_write_request", "invalid recovery request")
 		return
 	}
-	if len(req.AvoidPaths) > 0 && !supportsWritePathRecovery(r) {
-		writePlanningError(w, http.StatusUpgradeRequired, types.WritePlanRequired, types.WritePathRecoveryFeature+" client feature required")
+	if len(req.AvoidPaths) > 0 && !supportsWritePathRecovery(r) || req.RetryShards && !s.supportsWriteShardRecovery(r) {
+		writePlanningError(w, http.StatusUpgradeRequired, types.WritePlanRequired, "requested recovery feature required")
 		return
 	}
 	actor, err := s.writeActor(r)
@@ -109,7 +113,12 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	pathOnly := len(req.AvoidPaths) == 1 && req.AvoidPaths[0] == string(peerhttp.PathDirect)
-	if pathOnly && old.Transfer == nil {
+	sameLayout := pathOnly || req.RetryShards
+	avoidPaths := req.AvoidPaths
+	if req.RetryShards {
+		avoidPaths = old.Recovery.AvoidPaths
+	}
+	if sameLayout && old.Transfer == nil {
 		writePlanningMetaError(w, meta.ErrWritePlanConflict)
 		return
 	}
@@ -143,10 +152,10 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		writePlanningMetaError(w, err)
 		return
 	}
-	if pathOnly {
+	if sameLayout && len(avoidPaths) == 1 {
 		links := world.Network.Links[:0]
 		for _, link := range world.Network.Links {
-			if link.Path != req.AvoidPaths[0] {
+			if link.Path != avoidPaths[0] {
 				links = append(links, link)
 			}
 		}
@@ -164,7 +173,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		if types.ContainsUint64(excluded, id) {
 			n.Online = false
 		}
-		if pathOnly {
+		if sameLayout {
 			if n.Online && types.ContainsUint64(old.Layout.Nodes, id) {
 				retained = append(retained, n.ID)
 			}
@@ -172,12 +181,12 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 			retained = append(retained, n.ID)
 		}
 	}
-	if pathOnly {
+	if sameLayout {
 		world.Policy.MaxReplicaCount = len(old.Layout.Nodes)
 	}
 	obj := scheduler.ObjectRequirement{ObjectID: strconv.FormatUint(old.Object.ID, 10), ContentVersion: old.Object.Version, SizeBytes: uint64(old.Object.StoredSize), Intent: scheduler.ProtectionIntent{Tier: string(upload.Policy.Tier)}}
 	var decision scheduler.WriteDecision
-	if pathOnly {
+	if sameLayout {
 		confirmations := make([]string, 0, len(old.Confirmations))
 		for _, id := range old.Confirmations {
 			confirmations = append(confirmations, strconv.FormatUint(id, 10))
@@ -197,7 +206,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		decision, err = scheduler.PlanWriteRecoveryAt(&world, obj, len(old.Layout.Nodes), old.RequiredConfirmations, retained, now)
 	}
 	if err != nil || decision.Status != scheduler.StatusPlanProposed || decision.Plan == nil {
-		if pathOnly {
+		if sameLayout {
 			links := make([]string, 0, len(world.Network.Links))
 			for _, link := range world.Network.Links {
 				links = append(links, fmt.Sprintf("%s>%s/%s/available=%t/throughput=%d", link.From, link.To, link.Path, link.Available, link.ThroughputBPS))
@@ -213,7 +222,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		writePlanningMetaError(w, meta.ErrWritePlanConflict)
 		return
 	}
-	if pathOnly {
+	if sameLayout {
 		if !types.SameUint64Set(choice.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(choice.Confirmations, old.Confirmations) || choice.RequiredConfirmations != old.RequiredConfirmations {
 			writePlanningMetaError(w, meta.ErrWriteNoFeasible)
 			return
@@ -223,7 +232,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		for _, leg := range choice.Transfer.Legs {
-			if leg.Path == req.AvoidPaths[0] || types.ContainsUint64(done, leg.ToNodeID) {
+			if len(avoidPaths) == 1 && leg.Path == avoidPaths[0] || types.ContainsUint64(done, leg.ToNodeID) {
 				writePlanningMetaError(w, meta.ErrWritePlanConflict)
 				return
 			}
@@ -236,12 +245,31 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	sort.Slice(excluded, func(i, j int) bool { return excluded[i] < excluded[j] })
-	choice.Recovery = &types.WriteRecovery{Epoch: choice.Layout.Epoch, Attempts: old.Recovery.Attempts + 1, HardUntil: old.Recovery.HardUntil, Excluded: excluded, OperationID: req.OpID, RequestHash: meta.RecoveryRequestHash(req), FailedNodes: append([]uint64(nil), req.FailedNodes...), AvoidPaths: append([]string(nil), req.AvoidPaths...)}
-	if pathOnly {
+	choice.Recovery = &types.WriteRecovery{Epoch: choice.Layout.Epoch, Attempts: old.Recovery.Attempts + 1, HardUntil: old.Recovery.HardUntil, Excluded: excluded, OperationID: req.OpID, RequestHash: meta.RecoveryRequestHash(req), FailedNodes: append([]uint64(nil), req.FailedNodes...), AvoidPaths: append([]string(nil), avoidPaths...), RetryShards: req.RetryShards}
+	if sameLayout {
 		choice.Recovery.CompletedNodes = append([]uint64(nil), done...)
 	}
 	if choice.Transfer != nil {
 		choice.Transfer.ExpiresAt = old.Recovery.HardUntil
+	}
+	if sameLayout && s.supportsWriteShardRecovery(r) {
+		coverage, coverageErr := s.verifiedShardCoverage(old, done)
+		if coverageErr != nil {
+			writePlanningMetaError(w, coverageErr)
+			return
+		}
+		failedSources, failureErr := s.failedShardSources(old)
+		if failureErr != nil {
+			writePlanningMetaError(w, failureErr)
+			return
+		}
+		shards, shardErr := planWriteShardRecoveryWithFailuresAt(s.shardRecoveryNetwork(world.Network), old, done, coverage, failedSources, now)
+		if shardErr != nil {
+			log.Printf("write shard recovery no feasible: %v", shardErr)
+			writePlanningMetaError(w, meta.ErrWriteNoFeasible)
+			return
+		}
+		choice.Recovery.Shards = shards
 	}
 	plan, chunk, err := s.store.RecoverWriteChunk(actor, req, old, choice, snapshot.ProfileRevision, s.nodeMaxAge, time.Now())
 	if err != nil {

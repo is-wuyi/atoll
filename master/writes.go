@@ -27,6 +27,7 @@ type WritePlanningConfig struct {
 	ProbeTimeout           time.Duration
 	TransferPlanning       bool
 	TransferObservationTTL time.Duration
+	RelayBudget            types.TransferBudget
 }
 
 type writePlanner struct {
@@ -52,6 +53,11 @@ func (s *Server) EnableWritePlanning(cfg WritePlanningConfig) error {
 	}
 	if cfg.MaxReplicas < 1 || cfg.MaxReplicas > 32 || cfg.ProbeTimeout <= 0 || s.nodeMaxAge <= 0 {
 		return errors.New("invalid write planning resource limits")
+	}
+	if cfg.RelayBudget.UploadBPS != 0 || cfg.RelayBudget.DownloadBPS != 0 || cfg.RelayBudget.MaxConcurrent != 0 {
+		if cfg.RelayBudget.UploadBPS == 0 || cfg.RelayBudget.DownloadBPS == 0 || cfg.RelayBudget.MaxConcurrent < 1 || cfg.RelayBudget.MaxConcurrent > 32 {
+			return errors.New("invalid shard relay budget")
+		}
 	}
 	if err := s.store.EnableWritePlanning(); err != nil {
 		return err
@@ -124,6 +130,9 @@ func (s *Server) writePlanningGuard(next http.Handler) http.Handler {
 				return
 			}
 			features := []string{types.ObjectIDFeature, types.WritePlanFeature, types.WriteRecoveryFeature, types.WritePathRecoveryFeature}
+			if s.shardRecoveryEnabled() {
+				features = append(features, types.WriteShardRecoveryFeature)
+			}
 			if transferEnabled {
 				features = append(features, types.WriteTransferFeature)
 			}
@@ -204,7 +213,7 @@ func decodeWriteJSON(w http.ResponseWriter, r *http.Request, value any) error {
 		required = []string{"upload_id", "plan_id", "revision", "index", "logical_size", "stored_size", "encoding", "checksum"}
 	case *types.RecoverWriteChunkRequest:
 		required = []string{"upload_id", "plan_id", "revision", "index", "expected_epoch", "op_id"}
-		if !fields["avoid_paths"] {
+		if !fields["avoid_paths"] && !fields["retry_shards"] {
 			required = append(required, "failed_nodes")
 		}
 	case *types.CommitWriteRequest:

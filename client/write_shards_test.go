@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,6 +88,81 @@ func TestAssembleRecoveryShardsRejectsTruncatedAndWrongContent(t *testing.T) {
 				t.Fatal("invalid remote shard accepted")
 			}
 		})
+	}
+}
+
+func TestPutRecoveryShardUsesContentRange(t *testing.T) {
+	data := []byte("abcdefgh")
+	var ranges []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges = append(ranges, r.Header.Get("Content-Range"))
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get(types.WriteEpochHeader) != "2" || r.Header.Get(types.WriteAttemptHeader) == "" {
+			t.Errorf("missing write identity")
+		}
+		if r.Header.Get("Content-Range") == "bytes 0-3/8" {
+			if string(body) != "abcd" {
+				t.Errorf("wrong first shard: %q", body)
+			}
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, `{"size":4}`)
+			return
+		}
+		if r.Header.Get("Content-Range") != "bytes 4-7/8" || string(body) != "efgh" {
+			t.Errorf("wrong second shard: range=%s body=%q", r.Header.Get("Content-Range"), body)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"size":8}`)
+	}))
+	defer server.Close()
+	plan := shardAssemblyPlan(data)
+	plan.Recovery.Shards.Legs = []types.WriteShardLeg{{FromNodeID: 0, ToNodeID: 2, Offset: 0, Size: 4, Path: "http", BPS: 1}, {FromNodeID: 0, ToNodeID: 2, Offset: 4, Size: 4, Path: "http", BPS: 1}}
+	c := New("http://master.test")
+	for _, leg := range plan.Recovery.Shards.Legs {
+		if err := c.putRecoveryShard(peerhttp.WithPath(context.Background(), peerhttp.PathHTTP), types.WriteUpload{ID: types.StagingInodeBase + 7, PlanID: "shard-put", Revision: 1}, plan, leg, server.Listener.Addr().String(), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(ranges) != 2 || ranges[0] != "bytes 0-3/8" || ranges[1] != "bytes 4-7/8" {
+		t.Fatalf("wrong content ranges: %v", ranges)
+	}
+}
+
+func TestUploadRecoveryShardsNotifiesRemoteOnlyTarget(t *testing.T) {
+	data := []byte("abcdefgh")
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPut || r.Header.Get(types.WriteShardPullHeader) != "true" || r.Header.Get(types.WriteEpochHeader) != "2" {
+			t.Errorf("invalid pull notification: method=%s headers=%v", r.Method, r.Header)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	plan := shardAssemblyPlan(data)
+	plan.Layout.Nodes = []uint64{1, 2}
+	plan.Recovery.CompletedNodes = []uint64{1}
+	plan.Recovery.Shards.Legs = []types.WriteShardLeg{{FromNodeID: 1, ToNodeID: 2, Offset: 0, Size: 8, Path: "circuit", BPS: 1}}
+	c := New("http://master.test")
+	failed, err := c.uploadRecoveryShards(context.Background(), types.WriteUpload{ID: types.StagingInodeBase + 7, PlanID: "remote-only", Revision: 1}, types.PlanWriteChunkResponse{Plan: plan, Nodes: []types.NodeInfo{{ID: 2, Addr: server.Listener.Addr().String()}}}, data)
+	if err != nil || len(failed) != 0 || calls.Load() != 1 {
+		t.Fatalf("remote-only target was not notified: failed=%v calls=%d err=%v", failed, calls.Load(), err)
+	}
+}
+
+func TestWritePlanningNegotiatesShardRecovery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/capabilities" {
+			_, _ = io.WriteString(w, `{"features":["write-plan-v1","write-shard-recovery-v1"],"write_planning":true}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"plan":{"index":0,"object":{"id":1,"version":1,"logical_size":1,"stored_size":1,"encoding":"plain-v1","checksum_known":true},"layout":{"object_id":1,"epoch":1,"scheme":"replicate","nodes":[1]},"confirmations":[1],"required_confirmations":1,"recovery":{"epoch":1,"hard_until":"2026-11-30T01:00:00Z"}},"chunk":{},"nodes":[]}`)
+	}))
+	defer server.Close()
+	c := New(server.URL)
+	ok, err := c.WritePlanning(context.Background())
+	if err != nil || !ok || !c.writeShardRecovery {
+		t.Fatalf("shard recovery was not negotiated: ok=%t enabled=%t err=%v", ok, c.writeShardRecovery, err)
 	}
 }
 

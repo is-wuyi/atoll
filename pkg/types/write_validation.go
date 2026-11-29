@@ -37,10 +37,10 @@ func ValidateWriteChunkPlan(req PlanWriteChunkRequest, plan WriteChunkPlan) erro
 		if r.Epoch != plan.Layout.Epoch || r.Attempts > MaxWriteRecoveries || r.Epoch != uint64(r.Attempts)+1 || r.HardUntil.IsZero() || len(r.Excluded) > 32*MaxWriteRecoveries {
 			return errors.New("invalid write recovery state")
 		}
-		if r.Attempts == 0 && (r.OperationID != "" || r.RequestHash != "" || len(r.Excluded) > 0 || len(r.FailedNodes) > 0 || len(r.AvoidPaths) > 0 || len(r.CompletedNodes) > 0 || r.Shards != nil) {
+		if r.Attempts == 0 && (r.OperationID != "" || r.RequestHash != "" || len(r.Excluded) > 0 || len(r.FailedNodes) > 0 || len(r.AvoidPaths) > 0 || len(r.CompletedNodes) > 0 || r.RetryShards || r.Shards != nil) {
 			return errors.New("unexpected initial write recovery operation")
 		}
-		if r.Attempts > 0 && (r.OperationID == "" || len(r.OperationID) > 128 || strings.ContainsAny(r.OperationID, " \t\r\n") || len(r.RequestHash) != 64 || len(r.FailedNodes) > 32 || len(r.FailedNodes) == 0 && len(r.AvoidPaths) == 0 || len(r.FailedNodes) > 0 && len(r.AvoidPaths) > 0 || !ValidRecoveryAvoidPaths(r.AvoidPaths) || len(r.AvoidPaths) == 0 && len(r.CompletedNodes) > 0) {
+		if r.Attempts > 0 && (r.OperationID == "" || len(r.OperationID) > 128 || strings.ContainsAny(r.OperationID, " \t\r\n") || len(r.RequestHash) != 64 || len(r.FailedNodes) > 32 || len(r.FailedNodes) == 0 && len(r.AvoidPaths) == 0 || len(r.FailedNodes) > 0 && len(r.AvoidPaths) > 0 || !ValidRecoveryAvoidPaths(r.AvoidPaths) || len(r.AvoidPaths) == 0 && len(r.CompletedNodes) > 0 || r.RetryShards && (len(r.FailedNodes) > 0 || len(r.AvoidPaths) == 0 || r.Shards == nil)) {
 			return errors.New("invalid write recovery operation")
 		}
 		failed := map[uint64]bool{}

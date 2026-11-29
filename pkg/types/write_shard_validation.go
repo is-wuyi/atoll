@@ -17,7 +17,7 @@ func validateWriteShardRecovery(plan WriteChunkPlan, completed, targets map[uint
 	}
 	coverage := map[uint64][]WriteShardLeg{}
 	for _, leg := range shards.Legs {
-		if !targets[leg.ToNodeID] || completed[leg.ToNodeID] || leg.FromNodeID == leg.ToNodeID || leg.FromNodeID != 0 && !targets[leg.FromNodeID] || !ValidWriteShardRange(plan.Object, leg.Offset, leg.Size) || leg.BPS == 0 || leg.BPS > 1<<40 || leg.Path != "http" && leg.Path != "https" && leg.Path != "direct" && leg.Path != "circuit" || leg.Path == r.AvoidPaths[0] {
+		if !targets[leg.ToNodeID] || completed[leg.ToNodeID] || leg.FromNodeID == leg.ToNodeID || leg.FromNodeID != 0 && !targets[leg.FromNodeID] || !ValidWriteShardRange(plan.Object, leg.Offset, leg.Size) || leg.BPS == 0 || leg.BPS > 1<<40 || leg.Path != "http" && leg.Path != "https" && leg.Path != "direct" && leg.Path != "circuit" || leg.Path == r.AvoidPaths[0] || leg.SourceEpoch >= plan.Layout.Epoch && leg.SourceEpoch != 0 || (leg.FromNodeID == 0 || completed[leg.FromNodeID]) && leg.SourceEpoch != 0 {
 			return errors.New("invalid shard recovery leg")
 		}
 		coverage[leg.ToNodeID] = append(coverage[leg.ToNodeID], leg)

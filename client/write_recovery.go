@@ -27,6 +27,7 @@ func (c *Client) recoveryIdleTimeout() time.Duration {
 }
 
 var errWritePathRecovery = errors.New("required write replica is too slow on the direct path")
+var errWriteShardRetry = errors.New("shard sources need reassignment")
 var errWritePathProbe = errors.New("circuit path probe unavailable")
 
 type writePathProgressSample struct {
@@ -325,6 +326,9 @@ func (c *Client) waitRecoveryChunkWithPathRecovery(ctx context.Context, upload t
 			}
 		}
 		if len(stalled) > 0 {
+			if plan.Recovery.Shards != nil {
+				return nil, errWriteShardRetry
+			}
 			return stalled, errors.New("required write replicas made no payload progress")
 		}
 		if allowPathRecovery && c.writePathRecovery && plan.Transfer != nil && plan.Recovery.Attempts < types.MaxWriteRecoveries {
@@ -347,6 +351,9 @@ func (c *Client) waitRecoveryChunkWithPathRecovery(ctx context.Context, upload t
 
 func (c *Client) uploadRecoveryTargets(ctx context.Context, upload types.WriteUpload, out types.PlanWriteChunkResponse, data []byte) ([]uint64, error) {
 	plan := out.Plan
+	if plan.Recovery != nil && plan.Recovery.Shards != nil {
+		return c.uploadRecoveryShards(ctx, upload, out, data)
+	}
 	addresses := map[uint64]string{}
 	for _, n := range out.Nodes {
 		addresses[n.ID] = n.Addr
@@ -431,7 +438,11 @@ func validateRecoveredWritePlan(old, next types.WriteChunkPlan, req types.Recove
 }
 
 func validateRecoveredWritePlanWithCompleted(old, next types.WriteChunkPlan, req types.RecoverWriteChunkRequest, pathRecovery bool, completed []uint64) error {
-	if next.Recovery == nil || next.Recovery.Epoch != old.Recovery.Epoch+1 || next.Recovery.OperationID != req.OpID || next.Recovery.Attempts != old.Recovery.Attempts+1 || !next.Recovery.HardUntil.Equal(old.Recovery.HardUntil) || next.RequiredConfirmations < old.RequiredConfirmations || len(next.Layout.Nodes) < len(old.Layout.Nodes) || (next.Transfer == nil) != (old.Transfer == nil) || !reflect.DeepEqual(next.Recovery.FailedNodes, req.FailedNodes) || !reflect.DeepEqual(next.Recovery.AvoidPaths, req.AvoidPaths) {
+	expectedAvoid := req.AvoidPaths
+	if req.RetryShards {
+		expectedAvoid = old.Recovery.AvoidPaths
+	}
+	if next.Recovery == nil || next.Recovery.Epoch != old.Recovery.Epoch+1 || next.Recovery.OperationID != req.OpID || next.Recovery.Attempts != old.Recovery.Attempts+1 || !next.Recovery.HardUntil.Equal(old.Recovery.HardUntil) || next.RequiredConfirmations < old.RequiredConfirmations || len(next.Layout.Nodes) < len(old.Layout.Nodes) || (next.Transfer == nil) != (old.Transfer == nil) || !reflect.DeepEqual(next.Recovery.FailedNodes, req.FailedNodes) || !reflect.DeepEqual(next.Recovery.AvoidPaths, expectedAvoid) || next.Recovery.RetryShards != req.RetryShards {
 		return errors.New("master returned inconsistent recovery plan")
 	}
 	for _, id := range req.FailedNodes {
@@ -439,7 +450,7 @@ func validateRecoveredWritePlanWithCompleted(old, next types.WriteChunkPlan, req
 			return errors.New("master did not exclude failed upload node")
 		}
 	}
-	if len(req.AvoidPaths) == 0 {
+	if len(req.AvoidPaths) == 0 && !req.RetryShards {
 		if len(next.Recovery.CompletedNodes) > 0 {
 			return errors.New("master attached completed nodes to legacy recovery")
 		}
@@ -491,6 +502,7 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 		}
 		failed = pending
 		var avoidPaths []string
+		retryShards := false
 		if len(failed) == 0 {
 			var err error
 			failed, err = c.waitRecoveryChunkWithPathRecovery(ctx, upload, out.Plan, allowPathRecovery)
@@ -499,6 +511,8 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 			}
 			if errors.Is(err, errWritePathRecovery) {
 				avoidPaths = []string{string(peerhttp.PathDirect)}
+			} else if errors.Is(err, errWriteShardRetry) {
+				retryShards = true
 			} else {
 				if len(failed) == 0 {
 					return err
@@ -510,7 +524,7 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 			return fmt.Errorf("write recovery attempts exhausted: %w", transferErr)
 		}
 		recoverCtx := ctx
-		req := types.RecoverWriteChunkRequest{WriteBinding: plannedBinding(upload), Index: out.Plan.Index, ExpectedEpoch: out.Plan.Recovery.Epoch, OpID: newOpID(), FailedNodes: failed, AvoidPaths: avoidPaths}
+		req := types.RecoverWriteChunkRequest{WriteBinding: plannedBinding(upload), Index: out.Plan.Index, ExpectedEpoch: out.Plan.Recovery.Epoch, OpID: newOpID(), FailedNodes: failed, AvoidPaths: avoidPaths, RetryShards: retryShards}
 		if c.transferEnabled {
 			generation := c.transferGeneration()
 			c.transferMu.Lock()
@@ -541,7 +555,7 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 			recoverCtx = context.WithValue(ctx, transferSubmissionKey{}, generation)
 		}
 		var completed []uint64
-		if len(req.AvoidPaths) > 0 {
+		if len(req.AvoidPaths) > 0 || req.RetryShards {
 			latest, err := c.currentRecoveryStatus(ctx, upload, out.Plan)
 			if err != nil {
 				return err
@@ -567,6 +581,9 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 		}
 		if err := validatePlannedChunk(geometry, next); err != nil {
 			return err
+		}
+		if next.Plan.Recovery != nil && next.Plan.Recovery.Shards != nil && !c.writeShardRecovery {
+			return errors.New("master returned shard recovery without negotiated feature")
 		}
 		if err := validateRecoveredWritePlanWithCompleted(out.Plan, next.Plan, req, c.writePathRecovery, completed); err != nil {
 			return err

@@ -1,32 +1,17 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"atoll/pkg/access"
 	"atoll/pkg/types"
 )
-
-var errShardRange = errors.New("invalid shard range")
-
-type shardInterval struct {
-	offset, size int64
-}
-
-type shardStage struct {
-	mu       sync.Mutex
-	data     []byte
-	received []shardInterval
-}
 
 func parseShardContentRange(value string) (offset, size, total int64, err error) {
 	if !strings.HasPrefix(value, "bytes ") {
@@ -59,53 +44,70 @@ func (n *Node) shardClientLeg(plan *types.WriteShardPlan, offset, size int64) (t
 	return types.WriteShardLeg{}, false
 }
 
-func (n *Node) acceptShard(id, writeEpoch uint64, plan types.ReplicationPlan, leg types.WriteShardLeg, total int64, body io.Reader) (int64, bool, error) {
-	value, _ := n.shardStages.LoadOrStore(id, &shardStage{data: make([]byte, total)})
-	stage := value.(*shardStage)
-	stage.mu.Lock()
-	defer stage.mu.Unlock()
-	part := make([]byte, leg.Size)
-	if _, err := io.ReadFull(body, part); err != nil {
-		return 0, false, err
-	}
-	var extra [1]byte
-	if count, err := body.Read(extra[:]); count != 0 || err != io.EOF {
+func (n *Node) acceptShard(ctx context.Context, id, writeEpoch uint64, plan types.ReplicationPlan, leg types.WriteShardLeg, total int64, body io.Reader) (int64, bool, error) {
+	if total != plan.Object.Size || leg.Offset < 0 || leg.Size <= 0 || leg.Offset > total-leg.Size {
 		return 0, false, errShardRange
 	}
-	for _, current := range stage.received {
-		if current.offset == leg.Offset && current.size == leg.Size {
-			if !bytes.Equal(part, stage.data[current.offset:current.offset+current.size]) {
-				return 0, false, errShardRange
-			}
-			return n.completeShard(id, writeEpoch, plan, stage)
+	stage, err := n.openShardStage(id, writeEpoch, plan)
+	if err != nil {
+		return 0, false, err
+	}
+	stage.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			stage.mu.Unlock()
 		}
-		if current.offset < leg.Offset+leg.Size && leg.Offset < current.offset+current.size {
-			return 0, false, errShardRange
+	}()
+	fence, err := n.readFence(id)
+	if err != nil {
+		return 0, false, err
+	}
+	if fence != nil {
+		return 0, false, errObjectRetired
+	}
+	newPart := !stage.contains(leg)
+	if newPart {
+		if err := n.reserveCapacity(leg.Size); err != nil {
+			return 0, false, err
 		}
 	}
-	copy(stage.data[leg.Offset:leg.Offset+leg.Size], part)
-	stage.received = append(stage.received, shardInterval{offset: leg.Offset, size: leg.Size})
-	return n.completeShard(id, writeEpoch, plan, stage)
+	if err := stage.add(leg, body); err != nil {
+		if newPart && !stage.contains(leg) {
+			n.settleCapacity(0, leg.Size)
+		}
+		return 0, false, err
+	}
+	if err := n.reportShardCoverage(ctx, stage, id, writeEpoch); err != nil {
+		return 0, false, err
+	}
+	size, complete, err := n.completeShard(id, writeEpoch, plan, stage)
+	if err == nil && complete {
+		stage.mu.Unlock()
+		locked = false
+		if err := n.removeShardStages(id); err != nil {
+			return size, false, err
+		}
+	}
+	return size, complete, err
 }
 
 func (n *Node) completeShard(id, writeEpoch uint64, plan types.ReplicationPlan, stage *shardStage) (int64, bool, error) {
-	received := append([]shardInterval(nil), stage.received...)
-	sort.Slice(received, func(i, j int) bool { return received[i].offset < received[j].offset })
-	var end, count int64
-	for _, current := range received {
-		if current.offset != end {
-			return count, false, nil
-		}
-		end += current.size
-		count += current.size
+	reader, count, complete, err := stage.reader()
+	if err != nil || !complete {
+		return count, false, err
 	}
-	if end != int64(len(stage.data)) {
-		return count, false, nil
-	}
+	closer := reader.(io.Closer)
+	defer closer.Close()
 	checksum := &plan.Object.Checksum
-	size, _, err := n.storeVerifiedObjectFenced(id, bytes.NewReader(stage.data), checksum, plan.Object.Size, n.writeEpochFence(id, writeEpoch))
-	n.shardStages.Delete(id)
-	return size, err == nil, err
+	size, _, err := n.storeVerifiedObjectFenced(id, reader, checksum, plan.Object.Size, n.writeEpochFence(id, writeEpoch))
+	if err != nil {
+		return count, false, err
+	}
+	if err := closer.Close(); err != nil {
+		return count, false, err
+	}
+	return size, true, nil
 }
 
 func (n *Node) handleShardPut(w http.ResponseWriter, r *http.Request, id uint64) {
@@ -171,10 +173,14 @@ func (n *Node) handleShardPut(w http.ResponseWriter, r *http.Request, id uint64)
 	if progress != nil {
 		body = &progressCountingReader{src: body, counter: progress}
 	}
-	size, complete, err := n.acceptShard(id, writeEpoch, plan, leg, total, body)
+	size, complete, err := n.acceptShard(ctx, id, writeEpoch, plan, leg, total, body)
 	if err != nil {
 		if errors.Is(err, errCapacityExceeded) {
 			httpError(w, http.StatusInsufficientStorage, err.Error())
+			return
+		}
+		if errors.Is(err, errShardProof) {
+			httpError(w, http.StatusServiceUnavailable, err.Error())
 			return
 		}
 		if errors.Is(err, errShardRange) {

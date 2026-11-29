@@ -1,6 +1,10 @@
 package master
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -84,7 +88,7 @@ func TestMasterShardRecoveryUsesVerifiedPartialCoverage(t *testing.T) {
 	old.RequiredConfirmations = 3
 	old.Transfer.ExpiresAt = time.Now().Add(1000 * time.Second)
 	completed := []uint64{f.nodes[0]}
-	coverage := []VerifiedShardCoverage{{NodeID: partialID, Ranges: []types.WriteShardRange{{Offset: 65536, Size: 34464}}}}
+	coverage := []VerifiedShardCoverage{{NodeID: partialID, SourceEpoch: old.Layout.Epoch, Ranges: []types.WriteShardRange{{Offset: 65536, Size: 34464}}}}
 	nodes := append(append([]uint64(nil), f.nodes...), partialID)
 	network := masterShardRecoveryNetwork(nodes, time.Now())
 	network.Transfer.PlanTTLSeconds = 1000
@@ -101,7 +105,7 @@ func TestMasterShardRecoveryUsesVerifiedPartialCoverage(t *testing.T) {
 	for _, leg := range shards.Legs {
 		if leg.FromNodeID == partialID {
 			usedPartial = true
-			if leg.ToNodeID == partialID || leg.Offset != 65536 {
+			if leg.ToNodeID == partialID || leg.Offset != 65536 || leg.SourceEpoch != old.Layout.Epoch {
 				t.Fatalf("partial source supplied an invalid range: %+v", leg)
 			}
 		}
@@ -112,6 +116,134 @@ func TestMasterShardRecoveryUsesVerifiedPartialCoverage(t *testing.T) {
 	coverage[0].Ranges = []types.WriteShardRange{{Offset: 0, Size: 50000}, {Offset: 40000, Size: 50000}}
 	if _, err := planWriteShardRecoveryWithCoverageAt(network, old, completed, coverage, time.Now()); err == nil {
 		t.Fatal("overlapping verified coverage accepted")
+	}
+}
+
+func TestWriteShardRecoveryHTTPGeneratesAlternativePlan(t *testing.T) {
+	f := newWritePathRecoveryHTTPFixtureSize(t, 100000)
+	f.srv.writePlanner.config.RelayBudget = types.TransferBudget{UploadBPS: 1 << 20, DownloadBPS: 4 << 20, MaxConcurrent: 4}
+	f.addCircuitObservations(t)
+	descriptor, err := f.store.ObjectIntegrity(f.plan.Object.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.store.MarkVerifiedObjectDone(descriptor, f.nodes[0]); err != nil || !ok {
+		t.Fatalf("complete source rejected: marked=%v err=%v", ok, err)
+	}
+	req := f.recoveryRequest(peerhttp.PathRelay, "shard-http-recovery")
+	features := f.features + "," + types.WriteShardRecoveryFeature
+	var recovered types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", features, req, &recovered); rec.Code != http.StatusOK {
+		t.Fatalf("shard recovery: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	next := recovered.Plan
+	shards := next.Recovery.Shards
+	if shards == nil || len(shards.Legs) != 2 || shards.EstimatedSeconds <= 0 {
+		t.Fatalf("missing shard alternative plan: %+v", next)
+	}
+	used := map[uint64]bool{}
+	for _, leg := range shards.Legs {
+		used[leg.FromNodeID] = true
+		if leg.ToNodeID != f.nodes[1] || leg.Path != "circuit" {
+			t.Fatalf("invalid shard leg: %+v", leg)
+		}
+	}
+	if !used[0] || !used[f.nodes[0]] {
+		t.Fatalf("client and done source were not both selected: %+v", shards.Legs)
+	}
+	if !types.SameUint64Set(next.Layout.Nodes, f.plan.Layout.Nodes) || !types.SameUint64Set(next.Confirmations, f.plan.Confirmations) || !next.Recovery.HardUntil.Equal(f.plan.Recovery.HardUntil) {
+		t.Fatalf("shard recovery changed accepted safety: %+v", next)
+	}
+	var replayed types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", features, req, &replayed); rec.Code != http.StatusOK || !reflect.DeepEqual(replayed.Plan.Recovery.Shards, shards) {
+		t.Fatalf("shard replay differs: status=%d old=%+v replay=%+v", rec.Code, shards, replayed.Plan.Recovery.Shards)
+	}
+}
+
+func TestWriteShardRetryExcludesFailedSourceWithoutChangingLayout(t *testing.T) {
+	f := newWritePathRecoveryHTTPFixtureSize(t, 100000)
+	f.srv.writePlanner.config.RelayBudget = types.TransferBudget{UploadBPS: 1 << 20, DownloadBPS: 4 << 20, MaxConcurrent: 4}
+	f.addCircuitObservations(t)
+	descriptor, err := f.store.ObjectIntegrity(f.plan.Object.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.store.MarkVerifiedObjectDone(descriptor, f.nodes[0]); err != nil || !ok {
+		t.Fatalf("complete source rejected: marked=%v err=%v", ok, err)
+	}
+	features := f.features + "," + types.WriteShardRecoveryFeature
+	var first types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", features, f.recoveryRequest(peerhttp.PathRelay, "shard-before-retry"), &first); rec.Code != http.StatusOK || first.Plan.Recovery.Shards == nil {
+		t.Fatalf("initial shard recovery failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var failedLeg *types.WriteShardLeg
+	for i := range first.Plan.Recovery.Shards.Legs {
+		if first.Plan.Recovery.Shards.Legs[i].FromNodeID == f.nodes[0] {
+			failedLeg = &first.Plan.Recovery.Shards.Legs[i]
+			break
+		}
+	}
+	if failedLeg == nil {
+		t.Fatal("test plan did not assign the done source")
+	}
+	report := types.WriteShardCoverageReport{ObjectID: first.Plan.Object.ID, NodeID: failedLeg.ToNodeID, Epoch: first.Plan.Recovery.Epoch, FailedSources: []types.WriteShardSourceFailure{{NodeID: f.nodes[0], Offset: failedLeg.Offset, Size: failedLeg.Size}}}
+	if err := f.store.RecordWriteShardCoverage(report, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	req := f.recoveryRequest(peerhttp.PathRelay, "shard-retry")
+	for i := range req.Network.Links {
+		req.Network.Links[i].ThroughputBPS = 1 << 20
+	}
+	req.ExpectedEpoch = first.Plan.Recovery.Epoch
+	req.AvoidPaths = nil
+	req.RetryShards = true
+	var next types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", features, req, &next); rec.Code != http.StatusOK {
+		t.Fatalf("shard retry failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !types.SameUint64Set(next.Plan.Layout.Nodes, first.Plan.Layout.Nodes) || !types.SameUint64Set(next.Plan.Confirmations, first.Plan.Confirmations) || !next.Plan.Recovery.HardUntil.Equal(first.Plan.Recovery.HardUntil) || !next.Plan.Recovery.RetryShards {
+		t.Fatalf("shard retry changed accepted safety: %+v", next.Plan)
+	}
+	for _, leg := range next.Plan.Recovery.Shards.Legs {
+		if leg.FromNodeID == f.nodes[0] {
+			t.Fatalf("failed source was selected again: %+v", leg)
+		}
+	}
+	var replay types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", features, req, &replay); rec.Code != http.StatusOK || !reflect.DeepEqual(replay.Plan, next.Plan) {
+		t.Fatalf("shard retry replay differs: status=%d old=%+v replay=%+v", rec.Code, next.Plan, replay.Plan)
+	}
+}
+
+func TestWriteShardRecoveryRequiresRelayBudgetAndFeature(t *testing.T) {
+	f := newWritePathRecoveryHTTPFixtureSize(t, 100000)
+	f.addCircuitObservations(t)
+	req := f.recoveryRequest(peerhttp.PathRelay, "shard-without-budget")
+	var recovered types.PlanWriteChunkResponse
+	if rec := f.post(t, "/writes/chunks/recover", f.features+","+types.WriteShardRecoveryFeature, req, &recovered); rec.Code != http.StatusOK || recovered.Plan.Recovery.Shards != nil {
+		t.Fatalf("shards were generated without a relay budget: status=%d plan=%+v", rec.Code, recovered.Plan)
+	}
+	f2 := newWritePathRecoveryHTTPFixtureSize(t, 100000)
+	f2.srv.writePlanner.config.RelayBudget = types.TransferBudget{UploadBPS: 1, DownloadBPS: 1, MaxConcurrent: 1}
+	f2.addCircuitObservations(t)
+	req = f2.recoveryRequest(peerhttp.PathRelay, "shard-without-feature")
+	if rec := f2.post(t, "/writes/chunks/recover", f2.features, req, &recovered); rec.Code != http.StatusOK || recovered.Plan.Recovery.Shards != nil {
+		t.Fatalf("shards were generated without feature negotiation: status=%d plan=%+v", rec.Code, recovered.Plan)
+	}
+	rec := httptest.NewRecorder()
+	f2.srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/capabilities", nil))
+	var capabilities struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &capabilities); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, feature := range capabilities.Features {
+		found = found || feature == types.WriteShardRecoveryFeature
+	}
+	if !found {
+		t.Fatalf("configured relay budget did not advertise shard recovery: %+v", capabilities.Features)
 	}
 }
 

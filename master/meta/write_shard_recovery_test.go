@@ -139,6 +139,75 @@ func TestShardRecoveryRejectsUnverifiedSources(t *testing.T) {
 	}
 }
 
+func TestShardRecoveryUsesOnlyPersistedRangeProofs(t *testing.T) {
+	s, nodes, u, old, req, choice, revision, now := shardRecoveryMetaFixture(t, false)
+	choice.Recovery.Shards.Legs = nil
+	for _, target := range nodes[:2] {
+		choice.Recovery.Shards.Legs = append(choice.Recovery.Shards.Legs,
+			types.WriteShardLeg{FromNodeID: 0, ToNodeID: target, Offset: 0, Size: 32, Path: "circuit", BPS: 100},
+			types.WriteShardLeg{FromNodeID: 0, ToNodeID: target, Offset: 32, Size: 32, Path: "circuit", BPS: 100})
+	}
+	current, _, err := s.RecoverWriteChunk(WriteActor{}, req, old, choice, revision, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := types.WriteShardCoverageReport{ObjectID: old.Object.ID, NodeID: nodes[1], Epoch: current.Recovery.Epoch, Ranges: []types.WriteShardProof{{Offset: 32, Size: 32, Checksum: 1234}}}
+	if err := s.RecordWriteShardCoverage(proof, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordWriteShardCoverage(proof, now); err != nil {
+		t.Fatalf("identical proof replay rejected: %v", err)
+	}
+	conflict := proof
+	conflict.Ranges = append([]types.WriteShardProof(nil), proof.Ranges...)
+	conflict.Ranges[0].Checksum++
+	if err := s.RecordWriteShardCoverage(conflict, now); !errors.Is(err, ErrWritePlanConflict) {
+		t.Fatalf("conflicting proof replay accepted: %v", err)
+	}
+	next := current
+	next.Layout.Epoch++
+	recovery := *current.Recovery
+	next.Recovery = &recovery
+	shards := *current.Recovery.Shards
+	recovery.Shards = &shards
+	next.Recovery.Epoch = next.Layout.Epoch
+	next.Recovery.Attempts++
+	next.Recovery.OperationID = "partial-source"
+	nextReq := types.RecoverWriteChunkRequest{WriteBinding: writeBinding(u), Index: old.Index, ExpectedEpoch: current.Layout.Epoch, OpID: next.Recovery.OperationID, AvoidPaths: []string{"direct"}}
+	next.Recovery.RequestHash = RecoveryRequestHash(nextReq)
+	next.Recovery.Shards.Legs = []types.WriteShardLeg{
+		{FromNodeID: 0, ToNodeID: nodes[0], Offset: 0, Size: 32, Path: "circuit", BPS: 100},
+		{FromNodeID: nodes[1], ToNodeID: nodes[0], Offset: 32, Size: 32, Path: "circuit", BPS: 100, SourceEpoch: current.Layout.Epoch},
+		{FromNodeID: 0, ToNodeID: nodes[1], Offset: 0, Size: 32, Path: "circuit", BPS: 100},
+		{FromNodeID: 0, ToNodeID: nodes[1], Offset: 32, Size: 32, Path: "circuit", BPS: 100},
+	}
+	if _, _, err := s.RecoverWriteChunk(WriteActor{}, nextReq, current, next, revision, time.Hour, now); err != nil {
+		t.Fatalf("verified partial source rejected: %v", err)
+	}
+	coverage, err := s.WriteShardCoverageBefore(old.Object.ID, next.Layout.Epoch)
+	if err != nil || len(coverage) != 1 || coverage[0].Epoch != current.Layout.Epoch {
+		t.Fatalf("persisted coverage missing: %+v %v", coverage, err)
+	}
+	bad := next
+	badLayout := next.Layout
+	badLayout.Epoch++
+	bad.Layout = badLayout
+	badRecovery := *next.Recovery
+	bad.Recovery = &badRecovery
+	bad.Recovery.Epoch = bad.Layout.Epoch
+	bad.Recovery.Attempts++
+	bad.Recovery.OperationID = "unproven-source"
+	badReq := types.RecoverWriteChunkRequest{WriteBinding: writeBinding(u), Index: old.Index, ExpectedEpoch: next.Layout.Epoch, OpID: bad.Recovery.OperationID, AvoidPaths: []string{"direct"}}
+	bad.Recovery.RequestHash = RecoveryRequestHash(badReq)
+	badShards := *next.Recovery.Shards
+	badShards.Legs = append([]types.WriteShardLeg(nil), next.Recovery.Shards.Legs...)
+	badShards.Legs[1].SourceEpoch++
+	bad.Recovery.Shards = &badShards
+	if _, _, err := s.RecoverWriteChunk(WriteActor{}, badReq, next, bad, revision, time.Hour, now); !errors.Is(err, ErrWritePlanConflict) {
+		t.Fatalf("source from a different epoch accepted: %v", err)
+	}
+}
+
 func TestShardRecoveryRejectsEstimateBeyondRemainingLease(t *testing.T) {
 	s, nodes, _, old, req, choice, revision, now := shardRecoveryMetaFixture(t, true)
 	choice.Recovery.Shards.EstimatedSeconds = choice.Recovery.Shards.ExpiresAt.Sub(now).Seconds() + 1

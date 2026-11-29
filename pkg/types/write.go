@@ -12,6 +12,8 @@ const (
 	WriteEpochHeader          = "X-Atoll-Write-Epoch"
 	WriteResumeHeader         = "X-Atoll-Write-Resume"
 	WriteAttemptHeader        = "X-Atoll-Write-Attempt-ID"
+	WriteShardSourceHeader    = "X-Atoll-Shard-Source-Epoch"
+	WriteShardPullHeader      = "X-Atoll-Shard-Pull"
 	MaxWriteRecoveries        = 3
 	WriteRecoveryMaxTime      = 30 * time.Minute
 	PlainEncoding             = "plain-v1"
@@ -83,12 +85,33 @@ type WriteTransferPlan struct {
 }
 
 type WriteShardLeg struct {
-	FromNodeID uint64 `json:"from_node_id"`
-	ToNodeID   uint64 `json:"to_node_id"`
-	Offset     int64  `json:"offset"`
-	Size       int64  `json:"size"`
-	Path       string `json:"path"`
-	BPS        uint64 `json:"bps"`
+	FromNodeID  uint64 `json:"from_node_id"`
+	ToNodeID    uint64 `json:"to_node_id"`
+	Offset      int64  `json:"offset"`
+	Size        int64  `json:"size"`
+	Path        string `json:"path"`
+	BPS         uint64 `json:"bps"`
+	SourceEpoch uint64 `json:"source_epoch,omitempty"`
+}
+
+type WriteShardProof struct {
+	Offset   int64  `json:"offset"`
+	Size     int64  `json:"size"`
+	Checksum uint32 `json:"checksum"`
+}
+
+type WriteShardSourceFailure struct {
+	NodeID uint64 `json:"node_id"`
+	Offset int64  `json:"offset"`
+	Size   int64  `json:"size"`
+}
+
+type WriteShardCoverageReport struct {
+	ObjectID      uint64                    `json:"object_id"`
+	NodeID        uint64                    `json:"node_id"`
+	Epoch         uint64                    `json:"epoch"`
+	Ranges        []WriteShardProof         `json:"ranges,omitempty"`
+	FailedSources []WriteShardSourceFailure `json:"failed_sources,omitempty"`
 }
 
 type WriteShardPlan struct {
@@ -108,6 +131,7 @@ type WriteRecovery struct {
 	FailedNodes    []uint64        `json:"failed_nodes,omitempty"`
 	AvoidPaths     []string        `json:"avoid_paths,omitempty"`
 	CompletedNodes []uint64        `json:"completed_nodes,omitempty"`
+	RetryShards    bool            `json:"retry_shards,omitempty"`
 	Shards         *WriteShardPlan `json:"shards,omitempty"`
 }
 
@@ -205,6 +229,7 @@ type RecoverWriteChunkRequest struct {
 	OpID          string                    `json:"op_id"`
 	FailedNodes   []uint64                  `json:"failed_nodes,omitempty"`
 	AvoidPaths    []string                  `json:"avoid_paths,omitempty"`
+	RetryShards   bool                      `json:"retry_shards,omitempty"`
 	Network       *WriteTransferObservation `json:"network,omitempty"`
 }
 

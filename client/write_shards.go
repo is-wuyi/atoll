@@ -1,11 +1,16 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
 
 	"atoll/pkg/peerhttp"
 	"atoll/pkg/types"
@@ -24,6 +29,10 @@ func (c *Client) fetchRecoveryShard(ctx context.Context, addr string, plan types
 	}
 	end := leg.Offset + leg.Size - 1
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", leg.Offset, end))
+	if leg.SourceEpoch > 0 {
+		req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(plan.Recovery.Epoch, 10))
+		req.Header.Set(types.WriteShardSourceHeader, strconv.FormatUint(leg.SourceEpoch, 10))
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -86,4 +95,160 @@ func (c *Client) assembleRecoveryShards(ctx context.Context, plan types.WriteChu
 		out[id] = content
 	}
 	return out, nil
+}
+
+func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload, plan types.WriteChunkPlan, leg types.WriteShardLeg, addr string, data []byte) error {
+	if leg.FromNodeID != 0 || leg.Offset < 0 || leg.Size <= 0 || leg.Offset > int64(len(data))-leg.Size {
+		return errors.New("invalid client shard assignment")
+	}
+	if path, required := peerhttp.RequiredPath(ctx); required && (path == peerhttp.PathDirect || path == peerhttp.PathRelay) {
+		if c.secTransport == nil {
+			return errors.New("P2P shard plan requires a configured secure peer transport")
+		}
+		if _, ok := c.secTransport.base.(*peerhttp.Transport); !ok {
+			return errors.New("P2P shard plan requires a configured peer resolver")
+		}
+	}
+	c.transferMu.Lock()
+	limiter := c.transferUpload
+	c.transferMu.Unlock()
+	if limiter != nil {
+		release, err := limiter.Acquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		remaining := time.Until(plan.Recovery.HardUntil)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		putCtx, progress, cancel := newWriteProgressContext(ctx, remaining, c.recoveryIdleTimeout())
+		putCtx, observed := c.observeTransferUpload(putCtx, addr, plan.Object.ID)
+		started := time.Now()
+		status := 0
+		requestID := newOpID()
+		stopProgress := c.observeActiveWrite(putCtx, progress, upload, plan, leg.ToNodeID, requestID)
+		var body io.Reader = bytes.NewReader(data[leg.Offset : leg.Offset+leg.Size])
+		if limiter != nil {
+			body = limiter.Reader(putCtx, body, leg.BPS)
+		}
+		body = progress.Reader(body)
+		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, fmt.Sprintf("%s://%s/objects/%d", c.scheme(), addr, plan.Object.ID), body)
+		if err == nil {
+			req.ContentLength = leg.Size
+			req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", leg.Offset, leg.Offset+leg.Size-1, plan.Object.StoredSize))
+			req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(plan.Recovery.Epoch, 10))
+			req.Header.Set(types.WriteAttemptHeader, requestID)
+			var resp *http.Response
+			resp, err = c.HTTP.Do(req)
+			if err == nil {
+				status = resp.StatusCode
+				if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusPartialContent {
+					err = statusError(resp)
+				} else if resp.StatusCode == http.StatusCreated {
+					var result struct {
+						Size *int64 `json:"size"`
+					}
+					err = decodePlannedResponse(resp.Body, &result)
+					if err == nil && (result.Size == nil || *result.Size != plan.Object.StoredSize) {
+						err = errors.New("node acknowledged incorrect stored length")
+					}
+				}
+				resp.Body.Close()
+			}
+		}
+		if err == nil {
+			c.finishTransferUpload(observed, addr, leg.Size, started, status)
+		}
+		cancel()
+		stopProgress()
+		if err == nil {
+			return nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return last
+}
+
+func (c *Client) notifyRemoteShardTargets(ctx context.Context, out types.PlanWriteChunkResponse, addresses map[uint64]string) error {
+	clientTargets := map[uint64]bool{}
+	paths := map[uint64]string{}
+	for _, leg := range out.Plan.Recovery.Shards.Legs {
+		paths[leg.ToNodeID] = leg.Path
+		clientTargets[leg.ToNodeID] = clientTargets[leg.ToNodeID] || leg.FromNodeID == 0
+	}
+	for _, target := range out.Plan.Layout.Nodes {
+		if clientTargets[target] || types.ContainsUint64(out.Plan.Recovery.CompletedNodes, target) {
+			continue
+		}
+		requestCtx, cancel := context.WithTimeout(peerhttp.WithPath(ctx, peerhttp.Path(paths[target])), c.ioTimeout(1))
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodPut, fmt.Sprintf("%s://%s/objects/%d", c.scheme(), addresses[target], out.Plan.Object.ID), nil)
+		if err == nil {
+			req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(out.Plan.Recovery.Epoch, 10))
+			req.Header.Set(types.WriteShardPullHeader, "true")
+			var resp *http.Response
+			resp, err = c.HTTP.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusAccepted {
+					err = fmt.Errorf("shard pull notification returned %d", resp.StatusCode)
+				}
+			}
+		}
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) uploadRecoveryShards(ctx context.Context, upload types.WriteUpload, out types.PlanWriteChunkResponse, data []byte) ([]uint64, error) {
+	addresses := map[uint64]string{}
+	for _, node := range out.Nodes {
+		addresses[node.ID] = node.Addr
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed []uint64
+	var firstErr error
+	slots := make(chan struct{}, 2)
+	for _, leg := range out.Plan.Recovery.Shards.Legs {
+		if leg.FromNodeID != 0 {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return nil, ctx.Err()
+		}
+		wg.Add(1)
+		go func(leg types.WriteShardLeg) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			putCtx := peerhttp.WithPath(ctx, peerhttp.Path(leg.Path))
+			if err := c.putRecoveryShard(putCtx, upload, out.Plan, leg, addresses[leg.ToNodeID], data); err != nil {
+				mu.Lock()
+				failed = append(failed, leg.ToNodeID)
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}
+		}(leg)
+	}
+	wg.Wait()
+	if err := c.notifyRemoteShardTargets(ctx, out, addresses); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	sort.Slice(failed, func(i, j int) bool { return failed[i] < failed[j] })
+	return failed, firstErr
 }

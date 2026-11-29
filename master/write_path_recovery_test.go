@@ -59,6 +59,10 @@ func writePathRecoveryClientNetwork(nodes []uint64, path peerhttp.Path, now time
 }
 
 func newWritePathRecoveryHTTPFixture(t *testing.T) *writePathRecoveryHTTPFixture {
+	return newWritePathRecoveryHTTPFixtureSize(t, 64)
+}
+
+func newWritePathRecoveryHTTPFixtureSize(t *testing.T, size int) *writePathRecoveryHTTPFixture {
 	t.Helper()
 	store, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
@@ -96,12 +100,12 @@ func newWritePathRecoveryHTTPFixture(t *testing.T) *writePathRecoveryHTTPFixture
 		t.Fatalf("set protection: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var begin types.BeginWriteResponse
-	if rec := f.post(t, "/writes", f.features, types.BeginWriteRequest{Path: "/path-recovery", Size: 64, OpID: "begin-path-recovery"}, &begin); rec.Code != http.StatusCreated {
+	if rec := f.post(t, "/writes", f.features, types.BeginWriteRequest{Path: "/path-recovery", Size: int64(size), OpID: "begin-path-recovery"}, &begin); rec.Code != http.StatusCreated {
 		t.Fatalf("begin write: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	f.upload = begin.Upload
-	data := make([]byte, 64)
-	geometry := types.PlanWriteChunkRequest{WriteBinding: types.WriteBinding{UploadID: f.upload.ID, PlanID: f.upload.PlanID, Revision: f.upload.Revision}, LogicalSize: 64, StoredSize: 64, Encoding: types.PlainEncoding, Checksum: types.CRC32C(data), Network: writePathRecoveryClientNetwork(f.nodes, peerhttp.PathDirect, now)}
+	data := make([]byte, size)
+	geometry := types.PlanWriteChunkRequest{WriteBinding: types.WriteBinding{UploadID: f.upload.ID, PlanID: f.upload.PlanID, Revision: f.upload.Revision}, LogicalSize: int64(size), StoredSize: int64(size), Encoding: types.PlainEncoding, Checksum: types.CRC32C(data), Network: writePathRecoveryClientNetwork(f.nodes, peerhttp.PathDirect, now)}
 	var planned types.PlanWriteChunkResponse
 	if rec := f.post(t, "/writes/chunks", f.features, geometry, &planned); rec.Code != http.StatusOK {
 		t.Fatalf("initial plan: status=%d body=%s", rec.Code, rec.Body.String())

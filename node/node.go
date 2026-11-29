@@ -63,7 +63,7 @@ type Node struct {
 	inflight           int64 // 在飞临时写已预留的字节（rename 前的 temp 占用）
 	objectLocks        [objectLockStripes]sync.Mutex
 	activeObjectWrites sync.Map // object ID -> count, guarded by its object lock
-	shardStages        sync.Map // object ID -> *shardStage
+	shardStages        sync.Map // (object ID, epoch) -> *shardStage; bytes live on private disk
 
 	// Register 启动的后台循环生命周期：heartbeatLoop / 设备会话 renewLoop /
 	// 401 kickRenewFor 都挂在这条 ctx 上，CloseP2P 取消并 join。legacy 部署从不
@@ -212,6 +212,10 @@ func (n *Node) handlePut(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("Content-Range") != "" {
 		n.handleShardPut(w, r, id)
+		return
+	}
+	if r.Header.Get(types.WriteShardPullHeader) != "" {
+		n.handleShardPull(w, r, id)
 		return
 	}
 	checksum, err := checksumHeader(r)
@@ -1238,6 +1242,10 @@ func (n *Node) handleGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if r.Header.Get(types.WriteShardSourceHeader) != "" {
+		n.handleShardGet(w, r, id)
+		return
+	}
 	f, err := os.Open(n.objectPath(id))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1606,6 +1614,13 @@ func (n *Node) InitUsedBytes() error {
 	if err != nil {
 		return err
 	}
+	staged, err := n.shardStagingBytes()
+	if err != nil {
+		return err
+	}
+	n.capMu.Lock()
+	n.inflight = staged
+	n.capMu.Unlock()
 	n.used.Store(total)
 	return nil
 }
