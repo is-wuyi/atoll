@@ -19,6 +19,10 @@
 
 `write-path-recovery-v1` 允许客户端在真实目标进度持续很慢时，以 `avoid_paths:["direct"]` 请求有界路径恢复。Master 只在完全相同的 layout、confirmations、RequiredConfirmations、排除集合和原 `HardUntil` 下生成 epoch+1 计划，最多三次恢复，WriteEpoch 与迟到回执 fence 不变；没有可用 circuit 时返回 422，不消耗 epoch/attempt，客户端继续旧计划。Master 的按需 circuit probe 是同步的，probe 后必须刷新规划时间，避免把新观测误判成未来观测。`Recovery.CompletedNodes` 由真实 Done 快照生成并在事务内复核，新传输腿不得指向已完成副本。标准 failed-node 恢复不走该分支，AEAD 和内容确认条件不变。
 
+`write-shard-recovery-v1` 增加可选的 `Recovery.Shards` 替代计划，旧 `Transfer.Legs` 与请求哈希保持不变。plain 按 64 KiB 分片，AEAD 按完整 record 分片；同一 pending 目标可从客户端和多个已验证来源并行接收不重叠区间，Done 节点可供货但不能成为重复写入目标。scheduler 与 types 独立重算完整覆盖、路径、上下行/中继预算和连接数；同一 `(source,target,path)` 上的 range 复用一条流水线连接，不按分片数增加连接。`EstimatedSeconds` 随计划持久化，并不得超过剩余租约。存在 Shards 时 Master 按分片替代计划计账，不与 legacy Transfer 重复预留。
+
+当前仅完成计划、验证和持久化契约。`VerifiedShardCoverage` 是 planner 的显式输入，不是节点活性进度证明；事务中只接受客户端和当前真实 Done、非 Suspect 来源。范围证明回填、handler、客户端/节点执行和特性协商仍属后续执行批次，不能据此宣称分片 swarm 已完成。
+
 ## 网络观测与预算
 
 - 客户端只上报自身到发现节点的连接观测，绑定当前上传和用户空间。传输模式下节点存活以新鲜心跳与有效设备身份判定，Master 到节点的探测不能替代端点间可达关系。

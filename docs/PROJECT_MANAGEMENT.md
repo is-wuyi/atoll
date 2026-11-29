@@ -26,11 +26,11 @@ GitHub 的 issues closed 百分比只表示任务数量，不能表示最终计�
 ## 当前远程入口
 
 - [M3.1 同布局路径恢复](https://github.com/is-wuyi/atoll/milestone/1)：已完成，验收 Issue #2。
-- [M3.2 恢复场景多源分片补副本](https://github.com/is-wuyi/atoll/milestone/2)：当前为 #4 计划与验证器，随后 #5 执行器、#6 限定 L3。
+- [M3.2 恢复场景多源分片补副本](https://github.com/is-wuyi/atoll/milestone/2)：#4 已达 L1，当前为 #5 执行器，随后 #6 限定 L3。
 - [M3.3 首传分片 swarm 与中继预算](https://github.com/is-wuyi/atoll/milestone/3)：#7。
 - [M3.4 连续性能、普通读取与跨 Client](https://github.com/is-wuyi/atoll/milestone/4)：#8。
 - [M4 自治保护生命周期](https://github.com/is-wuyi/atoll/milestone/5)。
 
-- [Atoll Roadmap](https://github.com/users/is-wuyi/projects/2)：Evidence、Area、Status 和 Evidence link 字段已配置；#2 为 L3/Done，#4 为 L1/In Progress，#5–#8 为 Todo。
+- [Atoll Roadmap](https://github.com/users/is-wuyi/projects/2)：Evidence、Area、Status 和 Evidence link 字段已配置；#2 为 L3/Done，#4 为 L1/Done，#5 为 L2/In Progress，#6–#8 为 Todo。
 
 #3 是 #4 的重复项，已按 duplicate 关闭，不进入 Roadmap。
