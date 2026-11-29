@@ -1,0 +1,65 @@
+name: 纵向验收任务
+description: 具有明确安全边界、验收证据和清理要求的独立工作单元
+title: "[Area] "
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 目标结果
+      description: 完成后用户或系统获得什么可验证能力？
+    validations:
+      required: true
+  - type: textarea
+    id: non-goals
+    attributes:
+      label: 非目标
+      description: 本 Issue 明确不做什么？
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: 安全不变量
+      description: 布局、确认、AEAD、期限、fence、预算等不得削弱的条件。
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 实现范围与依赖
+      description: 相关模块、前置 Issue、兼容要求。
+  - type: dropdown
+    id: evidence-level
+    attributes:
+      label: 目标证据级别
+      options: [L0, L1, L2, L3, L4]
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 领域
+      options: [Protocol, Scheduler, Data Plane, Security, Acceptance, Documentation]
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收步骤
+      description: 指定测试、拓扑、成功条件，以及必须保留的失败边界。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据与文档
+      description: 需要更新的提交、测试输出、脱敏 evidence、PROGRESS.md 和设计文档。
+    validations:
+      required: true
+  - type: textarea
+    id: cleanup
+    attributes:
+      label: 清理要求
+      description: 进程、隔离目录、runtime 规则、临时凭据；明确不得触碰的正式资源。
+    validations:
+      required: true
