@@ -217,6 +217,20 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 		if err := types.ValidateWriteChunkPlan(geometry, choice); err != nil {
 			return ErrWritePlanConflict
 		}
+		if choice.Recovery.Shards != nil {
+			if choice.Recovery.Shards.EstimatedSeconds > choice.Recovery.Shards.ExpiresAt.Sub(now).Seconds() {
+				return ErrWritePlanConflict
+			}
+			for _, leg := range choice.Recovery.Shards.Legs {
+				if types.ContainsUint64(chunk.Done, leg.ToNodeID) && !types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
+					return ErrWriteRecoveryRetry
+				}
+				// 进度计数不能证明任意 range 覆盖；非客户端来源必须已完成整对象校验。
+				if leg.FromNodeID != 0 && (!types.ContainsUint64(chunk.Done, leg.FromNodeID) || types.ContainsUint64(chunk.Suspect, leg.FromNodeID)) {
+					return ErrWritePlanConflict
+				}
+			}
+		}
 		if (old.Transfer == nil) != (choice.Transfer == nil) || choice.Transfer != nil && !now.Before(choice.Transfer.ExpiresAt) {
 			return ErrWritePlanConflict
 		}

@@ -3,19 +3,21 @@ package types
 import "time"
 
 const (
-	WritePlanFeature         = "write-plan-v1"
-	WriteTransferFeature     = "write-transfer-v1"
-	WriteRecoveryFeature     = "write-recovery-v2"
-	WritePathRecoveryFeature = "write-path-recovery-v1"
-	WriteEpochHeader         = "X-Atoll-Write-Epoch"
-	WriteResumeHeader        = "X-Atoll-Write-Resume"
-	WriteAttemptHeader       = "X-Atoll-Write-Attempt-ID"
-	MaxWriteRecoveries       = 3
-	WriteRecoveryMaxTime     = 30 * time.Minute
-	PlainEncoding            = "plain-v1"
-	WritePending             = "pending"
-	WriteCommitted           = "committed"
-	WriteAborted             = "aborted"
+	WritePlanFeature          = "write-plan-v1"
+	WriteTransferFeature      = "write-transfer-v1"
+	WriteRecoveryFeature      = "write-recovery-v2"
+	WritePathRecoveryFeature  = "write-path-recovery-v1"
+	WriteShardRecoveryFeature = "write-shard-recovery-v1"
+	WriteShardRecoveryVersion = 1
+	WriteEpochHeader          = "X-Atoll-Write-Epoch"
+	WriteResumeHeader         = "X-Atoll-Write-Resume"
+	WriteAttemptHeader        = "X-Atoll-Write-Attempt-ID"
+	MaxWriteRecoveries        = 3
+	WriteRecoveryMaxTime      = 30 * time.Minute
+	PlainEncoding             = "plain-v1"
+	WritePending              = "pending"
+	WriteCommitted            = "committed"
+	WriteAborted              = "aborted"
 )
 
 type ProtectionTier string
@@ -80,16 +82,33 @@ type WriteTransferPlan struct {
 	ExpiresAt     time.Time          `json:"expires_at"`
 }
 
+type WriteShardLeg struct {
+	FromNodeID uint64 `json:"from_node_id"`
+	ToNodeID   uint64 `json:"to_node_id"`
+	Offset     int64  `json:"offset"`
+	Size       int64  `json:"size"`
+	Path       string `json:"path"`
+	BPS        uint64 `json:"bps"`
+}
+
+type WriteShardPlan struct {
+	Version          int             `json:"version"`
+	Legs             []WriteShardLeg `json:"legs"`
+	ExpiresAt        time.Time       `json:"expires_at"`
+	EstimatedSeconds float64         `json:"estimated_seconds"`
+}
+
 type WriteRecovery struct {
-	Epoch          uint64    `json:"epoch"`
-	Attempts       uint32    `json:"attempts"`
-	HardUntil      time.Time `json:"hard_until"`
-	Excluded       []uint64  `json:"excluded,omitempty"`
-	OperationID    string    `json:"operation_id,omitempty"`
-	RequestHash    string    `json:"request_hash,omitempty"`
-	FailedNodes    []uint64  `json:"failed_nodes,omitempty"`
-	AvoidPaths     []string  `json:"avoid_paths,omitempty"`
-	CompletedNodes []uint64  `json:"completed_nodes,omitempty"`
+	Epoch          uint64          `json:"epoch"`
+	Attempts       uint32          `json:"attempts"`
+	HardUntil      time.Time       `json:"hard_until"`
+	Excluded       []uint64        `json:"excluded,omitempty"`
+	OperationID    string          `json:"operation_id,omitempty"`
+	RequestHash    string          `json:"request_hash,omitempty"`
+	FailedNodes    []uint64        `json:"failed_nodes,omitempty"`
+	AvoidPaths     []string        `json:"avoid_paths,omitempty"`
+	CompletedNodes []uint64        `json:"completed_nodes,omitempty"`
+	Shards         *WriteShardPlan `json:"shards,omitempty"`
 }
 
 type WriteChunkPlan struct {

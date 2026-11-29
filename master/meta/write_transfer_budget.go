@@ -25,6 +25,47 @@ func addTransferRate(current, next uint64) (uint64, error) {
 	return current + next, nil
 }
 
+func addTransferLoad(loads map[uint64]TransferLoad, fromID, toID, bps uint64) error {
+	if fromID != 0 {
+		from := loads[fromID]
+		var err error
+		from.UploadBPS, err = addTransferRate(from.UploadBPS, bps)
+		if err != nil {
+			return err
+		}
+		from.Uploads++
+		loads[fromID] = from
+	}
+	to := loads[toID]
+	var err error
+	to.DownloadBPS, err = addTransferRate(to.DownloadBPS, bps)
+	if err != nil {
+		return err
+	}
+	to.Downloads++
+	loads[toID] = to
+	return nil
+}
+
+// Ranges on the same source/target/path share one multiplexed stream and one budgeted connection.
+func addShardTransferLoads(loads map[uint64]TransferLoad, legs []types.WriteShardLeg) error {
+	type connection struct {
+		from, to uint64
+		path     string
+	}
+	connections := map[connection]uint64{}
+	for _, leg := range legs {
+		key := connection{from: leg.FromNodeID, to: leg.ToNodeID, path: leg.Path}
+		connections[key] = max(connections[key], leg.BPS)
+	}
+	for key, bps := range connections {
+		if err := addTransferLoad(loads, key.from, key.to, bps); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func writeTransferLoadsTx(tx *bolt.Tx, now time.Time) (map[uint64]TransferLoad, error) {
 	loads := map[uint64]TransferLoad{}
 	b := tx.Bucket(bucketWrites)
@@ -79,26 +120,25 @@ func writeTransferLoadsTx(tx *bolt.Tx, now time.Time) (map[uint64]TransferLoad, 
 			if chunk.ID == 0 {
 				return ErrWritePlanConflict
 			}
+			if plan.Recovery != nil && plan.Recovery.Shards != nil {
+				pending := make([]types.WriteShardLeg, 0, len(plan.Recovery.Shards.Legs))
+				for _, leg := range plan.Recovery.Shards.Legs {
+					if !types.ContainsUint64(chunk.Done, leg.ToNodeID) || types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
+						pending = append(pending, leg)
+					}
+				}
+				if err := addShardTransferLoads(loads, pending); err != nil {
+					return err
+				}
+				continue
+			}
 			for _, leg := range plan.Transfer.Legs {
 				if types.ContainsUint64(chunk.Done, leg.ToNodeID) && !types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
 					continue
 				}
-				if leg.FromNodeID != 0 {
-					from := loads[leg.FromNodeID]
-					from.UploadBPS, err = addTransferRate(from.UploadBPS, leg.BPS)
-					if err != nil {
-						return err
-					}
-					from.Uploads++
-					loads[leg.FromNodeID] = from
-				}
-				to := loads[leg.ToNodeID]
-				to.DownloadBPS, err = addTransferRate(to.DownloadBPS, leg.BPS)
-				if err != nil {
+				if err := addTransferLoad(loads, leg.FromNodeID, leg.ToNodeID, leg.BPS); err != nil {
 					return err
 				}
-				to.Downloads++
-				loads[leg.ToNodeID] = to
 			}
 		}
 		return nil
@@ -138,23 +178,16 @@ func validateWriteTransferBudgetTx(tx *bolt.Tx, choice types.WriteChunkPlan, now
 	if err := mergeTransferLoads(loads, protection); err != nil {
 		return err
 	}
-	for _, leg := range choice.Transfer.Legs {
-		if leg.FromNodeID != 0 {
-			from := loads[leg.FromNodeID]
-			from.UploadBPS, err = addTransferRate(from.UploadBPS, leg.BPS)
-			if err != nil {
-				return err
-			}
-			from.Uploads++
-			loads[leg.FromNodeID] = from
-		}
-		to := loads[leg.ToNodeID]
-		to.DownloadBPS, err = addTransferRate(to.DownloadBPS, leg.BPS)
-		if err != nil {
+	if choice.Recovery != nil && choice.Recovery.Shards != nil {
+		if err := addShardTransferLoads(loads, choice.Recovery.Shards.Legs); err != nil {
 			return err
 		}
-		to.Downloads++
-		loads[leg.ToNodeID] = to
+	} else {
+		for _, leg := range choice.Transfer.Legs {
+			if err := addTransferLoad(loads, leg.FromNodeID, leg.ToNodeID, leg.BPS); err != nil {
+				return err
+			}
+		}
 	}
 	return validateTransferLoadsTx(tx, loads)
 }
