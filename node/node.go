@@ -63,6 +63,7 @@ type Node struct {
 	inflight           int64 // 在飞临时写已预留的字节（rename 前的 temp 占用）
 	objectLocks        [objectLockStripes]sync.Mutex
 	activeObjectWrites sync.Map // object ID -> count, guarded by its object lock
+	shardStages        sync.Map // object ID -> *shardStage
 
 	// Register 启动的后台循环生命周期：heartbeatLoop / 设备会话 renewLoop /
 	// 401 kickRenewFor 都挂在这条 ctx 上，CloseP2P 取消并 join。legacy 部署从不
@@ -207,6 +208,10 @@ func (n *Node) Handler() http.Handler {
 func (n *Node) handlePut(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseObjectID(w, r)
 	if !ok {
+		return
+	}
+	if r.Header.Get("Content-Range") != "" {
+		n.handleShardPut(w, r, id)
 		return
 	}
 	checksum, err := checksumHeader(r)

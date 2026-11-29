@@ -33,6 +33,42 @@ func writeTransferForObjectTx(tx *bolt.Tx, objectID uint64) (*types.WriteTransfe
 	return nil, ErrNotExist
 }
 
+func writeShardRecoveryForObjectTx(tx *bolt.Tx, objectID uint64) (*types.WriteShardPlan, error) {
+	if objectID < types.StagingInodeBase<<8 || objectID >= types.ObjectIDBase {
+		return nil, nil
+	}
+	owner, _ := types.ParseChunkID(objectID)
+	if !hasPlannedWriteTx(tx, owner) {
+		return nil, nil
+	}
+	rec, err := plannedWriteTx(tx, owner)
+	if err != nil {
+		return nil, err
+	}
+	if rec.Upload.State == types.WriteAborted {
+		return nil, ErrWriteExpired
+	}
+	for _, chunk := range rec.Upload.Chunks {
+		if chunk.Object.ID == objectID {
+			if chunk.Recovery == nil {
+				return nil, nil
+			}
+			return chunk.Recovery.Shards, nil
+		}
+	}
+	return nil, ErrNotExist
+}
+
+func (s *Store) WriteShardRecoveryForObject(objectID uint64) (*types.WriteShardPlan, error) {
+	var out *types.WriteShardPlan
+	err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		out, err = writeShardRecoveryForObjectTx(tx, objectID)
+		return err
+	})
+	return out, err
+}
+
 func (s *Store) WriteTransferForObject(objectID uint64) (*types.WriteTransferPlan, error) {
 	var out *types.WriteTransferPlan
 	err := s.db.View(func(tx *bolt.Tx) error {

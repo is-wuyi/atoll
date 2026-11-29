@@ -64,6 +64,11 @@ func (s *Server) handleReplicationPlan(w http.ResponseWriter, r *http.Request) {
 			httpErrorFromMeta(w, err)
 			return
 		}
+		out.WriteShards, err = s.store.WriteShardRecoveryForObject(id)
+		if err != nil {
+			httpErrorFromMeta(w, err)
+			return
+		}
 	} else {
 		out.Transfer = transfer
 	}

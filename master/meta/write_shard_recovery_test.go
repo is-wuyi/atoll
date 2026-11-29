@@ -27,6 +27,24 @@ func shardRecoveryMetaFixture(t *testing.T, done bool) (*Store, []uint64, types.
 	return s, nodes, u, old, req, choice, revision, now
 }
 
+func TestWriteShardRecoveryForObjectInitialPlanIsEmpty(t *testing.T) {
+	s, nodes := writeTestStore(t)
+	u := beginWriteTest(t, s, RootID, "initial-without-recovery", 8, false)
+	req, plan := writeChoice(u, 0, []byte("abcdefgh"), nodes[:2], nodes[:2])
+	plan.Recovery = nil
+	snapshot, err := s.AutonomySnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReserveWriteChunk(WriteActor{}, req, plan, snapshot.ProfileRevision, time.Hour, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	shards, err := s.WriteShardRecoveryForObject(plan.Object.ID)
+	if err != nil || shards != nil {
+		t.Fatalf("initial plan must have no shard plan: %+v %v", shards, err)
+	}
+}
+
 func TestShardRecoveryPersistsClientAndDoneSources(t *testing.T) {
 	s, nodes, u, old, req, choice, revision, now := shardRecoveryMetaFixture(t, true)
 	choice.Recovery.Shards.Legs = []types.WriteShardLeg{
@@ -47,6 +65,10 @@ func TestShardRecoveryPersistsClientAndDoneSources(t *testing.T) {
 	current, err := s.GetPlannedWrite(WriteActor{}, writeBinding(u), now)
 	if err != nil || current.Chunks[0].Recovery.Shards == nil {
 		t.Fatalf("persisted shard plan missing: %+v %v", current, err)
+	}
+	forObject, err := s.WriteShardRecoveryForObject(old.Object.ID)
+	if err != nil || forObject == nil || len(forObject.Legs) != 2 {
+		t.Fatalf("object shard plan missing: %+v %v", forObject, err)
 	}
 	if retired, _ := s.ListRetirements(); len(retired) != 0 {
 		t.Fatalf("done source was retired: %+v", retired)

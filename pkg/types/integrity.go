@@ -85,6 +85,7 @@ type ReplicationPlan struct {
 	Targets       []NodeInfo          `json:"targets"`
 	Sources       []NodeInfo          `json:"sources,omitempty"`
 	WriteTransfer *WriteTransferPlan  `json:"write_transfer,omitempty"`
+	WriteShards   *WriteShardPlan     `json:"write_shards,omitempty"`
 	Transfer      *ReplicaTransfer    `json:"transfer,omitempty"`
 	WriteProgress *WriteProgressState `json:"write_progress,omitempty"`
 }
