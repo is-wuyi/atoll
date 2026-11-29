@@ -21,7 +21,9 @@
 
 `write-shard-recovery-v1` 增加可选的 `Recovery.Shards` 替代计划，旧 `Transfer.Legs` 与请求哈希保持不变。plain 按 64 KiB 分片，AEAD 按完整 record 分片；同一 pending 目标可从客户端和多个已验证来源并行接收不重叠区间，Done 节点可供货但不能成为重复写入目标。scheduler 与 types 独立重算完整覆盖、路径、上下行/中继预算和连接数；同一 `(source,target,path)` 上的 range 复用一条流水线连接，不按分片数增加连接。`EstimatedSeconds` 随计划持久化，并不得超过剩余租约。存在 Shards 时 Master 按分片替代计划计账，不与 legacy Transfer 重复预留。
 
-当前仅完成计划、验证和持久化契约。`VerifiedShardCoverage` 是 planner 的显式输入，不是节点活性进度证明；事务中只接受客户端和当前真实 Done、非 Suspect 来源。范围证明回填、handler、客户端/节点执行和特性协商仍属后续执行批次，不能据此宣称分片 swarm 已完成。
+计划与持久化契约已完成。`VerifiedShardCoverage` 是 planner 的显式输入，不是节点活性进度证明；事务中只接受客户端和当前真实 Done、非 Suspect 来源。
+
+执行层已加入第一批真实 range 能力：客户端按 Shards 拉取并组装来源区间，节点通过 `ReplicationPlan.WriteShards` 接收授权范围，Range PUT 写入私有 staging，Done-source 通过现有 secure peer transport 拉取其他区间。重复 range 必须内容一致，重叠或不同内容拒绝，普通 `Recovery == nil` 计划不携带 Shards。只有完整覆盖并通过现有 CRC/原子发布路径后才返回 201 和上报 Done；部分写入返回 206，不能直接成为确认回执。handler 特性协商、更多来源与真实 range 证明回填仍属 #5 后续工作，不能据此宣称完整 swarm 已完成。
 
 ## 网络观测与预算
 
