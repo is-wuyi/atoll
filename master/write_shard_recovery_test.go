@@ -247,6 +247,29 @@ func TestWriteShardRecoveryRequiresRelayBudgetAndFeature(t *testing.T) {
 	}
 }
 
+func TestReplicationSourceIncludesOnlyDoneOrVerifiedPartial(t *testing.T) {
+	const nodeID = uint64(7)
+	partial := &types.WriteShardPlan{Legs: []types.WriteShardLeg{{FromNodeID: nodeID, SourceEpoch: 2}}}
+	for _, test := range []struct {
+		name   string
+		object types.ObjectIntegrity
+		shards *types.WriteShardPlan
+		want   bool
+	}{
+		{name: "done", object: types.ObjectIntegrity{Done: []uint64{nodeID}}, want: true},
+		{name: "partial", shards: partial, want: true},
+		{name: "pending"},
+		{name: "done-suspect", object: types.ObjectIntegrity{Done: []uint64{nodeID}, Suspect: []uint64{nodeID}}},
+		{name: "partial-suspect", object: types.ObjectIntegrity{Suspect: []uint64{nodeID}}, shards: partial},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := eligibleReplicationSource(test.object, test.shards, nodeID); got != test.want {
+				t.Fatalf("eligible source=%t want=%t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestShardRecoveryInputRejectsOutsideCompletedSource(t *testing.T) {
 	f := newWritePathRecoveryHTTPFixture(t)
 	if _, err := shardRecoveryInput(f.plan, []uint64{999}); err == nil {

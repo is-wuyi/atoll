@@ -388,14 +388,14 @@ func (c *Client) observeTransferUpload(ctx context.Context, addr string, objectI
 // Called only after the node's complete stored-size acknowledgement. This is
 // application-confirmed goodput, including request overhead and budget pacing.
 func (c *Client) finishTransferUpload(observed *transferUploadObservation, addr string, size int64, started time.Time, status int) {
-	if observed == nil || status != http.StatusCreated || observed.ctx != nil && observed.ctx.Err() != nil {
+	if observed == nil || status != http.StatusCreated && status != http.StatusPartialContent || observed.ctx != nil && observed.ctx.Err() != nil {
 		return
 	}
 	observed.mu.Lock()
 	response, path := observed.response, observed.ordinary
 	observed.mu.Unlock()
 	if response.Phase == peerhttp.PhaseResponse {
-		if response.Master || response.ErrorKind != "" || response.Status != http.StatusCreated {
+		if response.Master || response.ErrorKind != "" || response.Status != status {
 			return
 		}
 		path = string(response.Path)

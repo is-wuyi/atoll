@@ -153,8 +153,8 @@ func TestAutoRequestIDOptIn(t *testing.T) {
 		readAll(t, res)
 	}
 	obs := sink.snapshot()
-	if len(obs) != 4 {
-		t.Fatalf("observations = %d, want a dial and a completion per request", len(obs))
+	if len(obs) != 3 {
+		t.Fatalf("observations = %d, want one dial and two completions", len(obs))
 	}
 	if obs[0].RequestID == "" || obs[0].RequestID == obs[2].RequestID {
 		t.Fatalf("auto IDs must exist and differ per request: %q vs %q", obs[0].RequestID, obs[2].RequestID)
@@ -166,11 +166,11 @@ func TestAutoRequestIDOptIn(t *testing.T) {
 	// resolver reads from the dial context the same ID the reports carry and can
 	// correlate it with ConnectionID without any side channel.
 	dialCtxs := peer.dialContexts()
-	if len(dialCtxs) != 2 {
-		t.Fatalf("dials = %d, want 2", len(dialCtxs))
+	if len(dialCtxs) != 1 {
+		t.Fatalf("dials = %d, want 1 reused connection", len(dialCtxs))
 	}
-	if RequestID(dialCtxs[0]) != obs[0].RequestID || RequestID(dialCtxs[1]) != obs[2].RequestID {
-		t.Fatalf("dial context IDs = %q, %q, want the reports' IDs", RequestID(dialCtxs[0]), RequestID(dialCtxs[1]))
+	if RequestID(dialCtxs[0]) != obs[0].RequestID {
+		t.Fatalf("dial context ID = %q, want %q", RequestID(dialCtxs[0]), obs[0].RequestID)
 	}
 
 	// 2. A caller-set ID is reported verbatim, not replaced.
@@ -181,8 +181,8 @@ func TestAutoRequestIDOptIn(t *testing.T) {
 	}
 	readAll(t, res)
 	obs = sink.snapshot()
-	if obs[len(obs)-2].RequestID != "caller-id-1" || obs[len(obs)-1].RequestID != "caller-id-1" {
-		t.Fatalf("caller ID reports = %q, %q", obs[len(obs)-2].RequestID, obs[len(obs)-1].RequestID)
+	if obs[len(obs)-1].RequestID != "caller-id-1" {
+		t.Fatalf("caller ID report = %q", obs[len(obs)-1].RequestID)
 	}
 
 	// 3. A request-level reporter opts in even without a transport reporter.
@@ -581,10 +581,10 @@ func TestResponseCompleteWithoutBody(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	obs := sink.snapshot()
-	if len(obs) != 4 {
-		t.Fatalf("observations = %+v, want dial and completion per request", obs)
+	if len(obs) != 3 {
+		t.Fatalf("observations = %+v, want one dial and two completions", obs)
 	}
-	for _, i := range []int{1, 3} {
+	for _, i := range []int{1, 2} {
 		if obs[i].Phase != PhaseResponse || obs[i].ErrorKind != ErrorNone {
 			t.Fatalf("completion = %+v, want a proven completion", obs[i])
 		}
@@ -658,8 +658,8 @@ func TestConcurrentReporterSwap(t *testing.T) {
 	close(stop)
 	swapper.Wait()
 
-	if got := script.dials.Load(); got != 40 {
-		t.Fatalf("dials = %d, want 40", got)
+	if got := script.dials.Load(); got == 0 || got > 40 {
+		t.Fatalf("dials = %d, want bounded pooling under 40 requests", got)
 	}
 	for _, s := range []*observationSink{sinkA, sinkB} {
 		for _, o := range s.snapshot() {

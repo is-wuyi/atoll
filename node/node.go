@@ -64,6 +64,8 @@ type Node struct {
 	objectLocks        [objectLockStripes]sync.Mutex
 	activeObjectWrites sync.Map // object ID -> count, guarded by its object lock
 	shardStages        sync.Map // (object ID, epoch) -> *shardStage; bytes live on private disk
+	shardPullFailures  sync.Map // object ID -> terminally failed epoch, until a newer plan or cleanup
+	shardProgressLocks [objectLockStripes]sync.Mutex
 
 	// Register 启动的后台循环生命周期：heartbeatLoop / 设备会话 renewLoop /
 	// 401 kickRenewFor 都挂在这条 ctx 上，CloseP2P 取消并 join。legacy 部署从不
@@ -1680,6 +1682,11 @@ func (n *Node) NodeIDForTest() uint64 { return uint64(n.nodeID.Load()) }
 
 // DataDirForTest 返回数据目录路径。
 func (n *Node) DataDirForTest() string { return n.dataDir }
+
+func (n *Node) ShardPullIdleForTest(objectID uint64) bool {
+	_, active := n.pulling.Load(objectID)
+	return !active
+}
 
 // objectPathForTest 返回对象的磁盘路径（供测试直接检查文件内容）。
 func (n *Node) objectPathForTest(id uint64) string { return n.objectPath(id) }

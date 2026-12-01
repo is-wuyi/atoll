@@ -195,7 +195,7 @@ func TestPeerCLIProcessesAndRelease(t *testing.T) {
 	}
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "atoll")
-	buildCtx, buildCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	buildCtx, buildCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer buildCancel()
 	build := exec.CommandContext(buildCtx, "go", "build", "-race", "-o", binary, "./cmd/atoll")
 	build.Dir = filepath.Join("..", "..")
@@ -405,7 +405,7 @@ func TestPeerCLIDiagnosticsResultFailure(t *testing.T) {
 	}
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "atoll")
-	buildCtx, buildCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	buildCtx, buildCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer buildCancel()
 	build := exec.CommandContext(buildCtx, "go", "build", "-race", "-o", binary, "./cmd/atoll")
 	build.Dir = filepath.Join("..", "..")

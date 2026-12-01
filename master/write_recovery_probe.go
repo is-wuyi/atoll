@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -41,20 +42,45 @@ func (s *Server) allowRecoveryProbe(source, target uint64, now time.Time) bool {
 	return true
 }
 
-func (s *Server) probeRecoveryCircuit(ctx context.Context, plan types.WriteChunkPlan) {
+func (s *Server) probeRecoveryCircuit(ctx context.Context, plan types.WriteChunkPlan, completed []uint64) {
 	if plan.Transfer == nil || s.writePlanner == nil {
 		return
 	}
 	seen := map[transferProbeLeg]bool{}
+	completedSet := map[uint64]bool{}
+	for _, id := range completed {
+		completedSet[id] = types.ContainsUint64(plan.Layout.Nodes, id)
+	}
 	var legs []transferProbeLeg
-	for _, leg := range plan.Transfer.Legs {
-		candidate := transferProbeLeg{source: leg.FromNodeID, target: leg.ToNodeID}
-		if leg.Path != string(peerhttp.PathDirect) || candidate.source == 0 || candidate.target == 0 || seen[candidate] {
-			continue
+	add := func(source, target uint64) {
+		candidate := transferProbeLeg{source: source, target: target}
+		if source == 0 || target == 0 || source == target || seen[candidate] || len(legs) >= 32 {
+			return
 		}
 		seen[candidate] = true
 		legs = append(legs, candidate)
 	}
+	for _, source := range completed {
+		if !completedSet[source] {
+			continue
+		}
+		for _, target := range plan.Layout.Nodes {
+			if !completedSet[target] {
+				add(source, target)
+			}
+		}
+	}
+	for _, leg := range plan.Transfer.Legs {
+		if leg.Path == string(peerhttp.PathDirect) {
+			add(leg.FromNodeID, leg.ToNodeID)
+		}
+	}
+	sort.Slice(legs, func(i, j int) bool {
+		if legs[i].source != legs[j].source {
+			return legs[i].source < legs[j].source
+		}
+		return legs[i].target < legs[j].target
+	})
 	if len(legs) == 0 {
 		return
 	}

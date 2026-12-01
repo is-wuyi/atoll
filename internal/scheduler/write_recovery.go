@@ -21,6 +21,14 @@ func pendingWriteRecoveryTargets(targets, completed []string) []string {
 func buildWriteRecoveryCandidate(e *engine, obj ObjectRequirement, targets, confirms, pending, completed []string, now time.Time) (writeCandidate, bool) {
 	withoutNetwork := *e.snap
 	withoutNetwork.Network = nil
+	withoutNetwork.Nodes = append([]Node(nil), e.snap.Nodes...)
+	// Completed durability does not depend on current liveness. Only this layout
+	// copy marks those IDs online; transfer selection uses the original snapshot.
+	for i := range withoutNetwork.Nodes {
+		if stringMember(completed, withoutNetwork.Nodes[i].ID) {
+			withoutNetwork.Nodes[i].Online = true
+		}
+	}
 	engineCopy := *e
 	engineCopy.snap = &withoutNetwork
 	candidate, ok := buildWriteCandidate(&engineCopy, obj, targets, confirms, now)
@@ -58,6 +66,13 @@ func planWriteRecoveryAt(snap *Snapshot, obj ObjectRequirement, minReplicas, min
 	}
 	e := newEngine(work, work.Policy, now)
 	eligible := e.eligibleForNew(obj.SizeBytes)
+	// A completed replica remains durable evidence even while its node is offline.
+	// Only completed IDs gain retention eligibility; no new payload targets them.
+	for _, id := range completed {
+		if !stringMember(eligible, id) {
+			eligible = append(eligible, id)
+		}
+	}
 	exact := append([]string(nil), exactConfirmations...)
 	if exactConfirmations != nil {
 		if len(exact) == 0 || len(exact) > minReplicas {
@@ -231,6 +246,12 @@ func ValidateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, deci
 func validateWriteRecoveryDecisionAt(snap *Snapshot, obj ObjectRequirement, decision WriteDecision, minReplicas, minConfirmations int, exactConfirmations, retained, completed []string, now time.Time) *ValidationReport {
 	layoutSnap := *snap
 	layoutSnap.Network = nil
+	layoutSnap.Nodes = append([]Node(nil), snap.Nodes...)
+	for i := range layoutSnap.Nodes {
+		if stringMember(completed, layoutSnap.Nodes[i].ID) {
+			layoutSnap.Nodes[i].Online = true
+		}
+	}
 	layoutDecision := decision
 	layoutDecision.Transfer = nil
 	report := ValidateWriteDecisionAt(&layoutSnap, obj, layoutDecision, now)

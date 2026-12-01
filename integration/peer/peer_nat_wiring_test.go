@@ -227,11 +227,13 @@ func validateRelayOnlyObservations(obs []peerhttp.Observation, target, peerID st
 					serving = &dials[o.RequestID][i]
 				}
 			}
-			if serving == nil || responses[o.RequestID] || serving.Method != o.Method || serving.RequestPath != o.RequestPath {
+			if responses[o.RequestID] || serving == nil && (o.ConnectionID == "" || o.StreamID == "" || o.RemoteAddress == "") || serving != nil && (serving.Method != o.Method || serving.RequestPath != o.RequestPath) {
 				return fmt.Errorf("response was not bound to its accepted dial: %+v", o)
 			}
-			// A completed response must match the dial that served it exactly.
-			if o.ErrorKind == peerhttp.ErrorNone && (serving.ConnectionID != o.ConnectionID || serving.StreamID != o.StreamID || serving.RemoteAddress != o.RemoteAddress) {
+			// A completed response must match the dial that served it exactly. A
+			// reused connection has no new dial; GotConn still supplies the facts
+			// checked below and in the completed-response comparison when present.
+			if serving != nil && o.ErrorKind == peerhttp.ErrorNone && (serving.ConnectionID != o.ConnectionID || serving.StreamID != o.StreamID || serving.RemoteAddress != o.RemoteAddress) {
 				return fmt.Errorf("completed response was not bound to its accepted dial: %+v", o)
 			}
 			responses[o.RequestID] = true

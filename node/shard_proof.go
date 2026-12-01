@@ -55,7 +55,7 @@ func (n *Node) reportShardCoverage(ctx context.Context, stage *shardStage, objec
 	return n.postShardReport(ctx, report)
 }
 
-func (n *Node) reportShardFailure(ctx context.Context, plan types.ReplicationPlan, leg types.WriteShardLeg) {
+func (n *Node) reportShardFailure(ctx context.Context, plan types.ReplicationPlan, leg types.WriteShardLeg) error {
 	report := types.WriteShardCoverageReport{ObjectID: plan.Object.ObjectID, NodeID: uint64(n.nodeID.Load()), Epoch: plan.Object.WriteEpoch, FailedSources: []types.WriteShardSourceFailure{{NodeID: leg.FromNodeID, Offset: leg.Offset, Size: leg.Size}}}
-	_ = n.postShardReport(ctx, report)
+	return n.postShardReport(ctx, report)
 }

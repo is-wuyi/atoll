@@ -465,7 +465,7 @@ func validateRecoveredWritePlanWithCompleted(old, next types.WriteChunkPlan, req
 		}
 	}
 	for _, leg := range next.Transfer.Legs {
-		if leg.Path == req.AvoidPaths[0] {
+		if len(expectedAvoid) == 1 && leg.Path == expectedAvoid[0] {
 			return errors.New("master returned an avoided recovery path")
 		}
 		if types.ContainsUint64(completed, leg.ToNodeID) {
@@ -531,9 +531,9 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 			c.transferObservation = nil
 			c.transferMu.Unlock()
 			requiredPath := peerhttp.PathUnknown
-			if len(avoidPaths) == 1 && avoidPaths[0] == string(peerhttp.PathDirect) {
+			if len(avoidPaths) == 1 && avoidPaths[0] == string(peerhttp.PathDirect) || retryShards {
 				// A reachable but slow direct probe never discovers its relay alternative.
-				// Path recovery needs fresh evidence, not an invented circuit candidate.
+				// Path and shard recovery need fresh circuit evidence.
 				requiredPath = peerhttp.PathRelay
 			}
 			observation, err := c.observeWriteTransferOnPath(ctx, upload, requiredPath)

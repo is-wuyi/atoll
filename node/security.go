@@ -786,6 +786,16 @@ func (s *nodeSecurity) isMasterOrigin(u *url.URL) bool {
 // authorizePeer 是 peer 数据面出站授权（access.Transport 回调）：先向 master
 // 换取绑定 method/path/query/plan/bodyhash 的短时票据，再把票据放到原请求上。
 // 对象 payload 不发给 master（哈希只经 GetBody 取小控制体，流式 body 一律空哈希）。
+func (s *nodeSecurity) refreshPeerForTicket(ctx context.Context) error {
+	s.node.p2pMu.Lock()
+	p := s.node.p2p
+	s.node.p2pMu.Unlock()
+	if p == nil {
+		return errP2PClosed
+	}
+	return p.refreshForAuthorize(ctx)
+}
+
 func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 	// scheme/URL 歧义加固（镜像 client.applyNodeAuth 的同款防线）：scheme 必须与
 	// master 配置一致——https master 绝不换票降级把数据交付给明文 peer；userinfo/
@@ -852,6 +862,13 @@ func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 	var tk access.Ticket
 	sent, _ := s.snapshot()
 	status, err := s.postJSON(req.Context(), s.node.httpClient, "/security/tickets", ticketReq, &tk)
+	if status == http.StatusForbidden {
+		// A directory revision can advance between issue and validation. Refresh
+		// once so the same strict revision check is evaluated on current state.
+		if refreshErr := s.refreshPeerForTicket(req.Context()); refreshErr == nil {
+			status, err = s.postJSON(req.Context(), s.node.httpClient, "/security/tickets", ticketReq, &tk)
+		}
+	}
 	if status == http.StatusUnauthorized {
 		// 会话可能刚被轮转：按被拒 token 条件续期一次后最多重试一次。
 		if rerr := s.renewAfterRejection(req.Context(), sent); rerr == nil {

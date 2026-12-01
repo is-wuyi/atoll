@@ -25,6 +25,23 @@ func verifyReplicaAt(client *http.Client, scheme, addr string, objectID uint64) 
 	}
 }
 
+func eligibleReplicationSource(d types.ObjectIntegrity, shards *types.WriteShardPlan, nodeID uint64) bool {
+	if types.ContainsUint64(d.Suspect, nodeID) {
+		return false
+	}
+	if types.ContainsUint64(d.Done, nodeID) {
+		return true
+	}
+	if shards != nil {
+		for _, leg := range shards.Legs {
+			if leg.FromNodeID == nodeID && leg.SourceEpoch > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) handleReplicationPlan(w http.ResponseWriter, r *http.Request) {
 	id, idErr := strconv.ParseUint(r.URL.Query().Get("object_id"), 10, 64)
 	nodeID, nodeErr := strconv.ParseUint(r.URL.Query().Get("node_id"), 10, 64)
@@ -77,7 +94,7 @@ func (s *Server) handleReplicationPlan(w http.ResponseWriter, r *http.Request) {
 		if err != nil || time.Since(target.LastHeartbeat) > s.nodeMaxAge {
 			continue
 		}
-		if types.ContainsUint64(d.Done, targetID) && !types.ContainsUint64(d.Suspect, targetID) {
+		if eligibleReplicationSource(d, out.WriteShards, targetID) {
 			out.Sources = append(out.Sources, target)
 		}
 		if targetID != nodeID && !types.ContainsUint64(d.Done, targetID) {

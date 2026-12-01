@@ -109,16 +109,22 @@ func (n *Node) probeTransferPeer(ctx context.Context, peer types.NodeInfo, requi
 	if _, peer := base.(*peerhttp.Transport); peer {
 		link.Path = string(peerhttp.PathUnknown)
 	}
-	var path atomic.Value
+	var path, failureKind atomic.Value
 	path.Store(link.Path)
+	failureKind.Store("")
 	probeCtx = peerhttp.WithReporter(probeCtx, &peerhttp.Reporter{Observe: func(observation peerhttp.Observation) {
 		if observation.Phase == peerhttp.PhaseResponse && !observation.Master {
 			path.Store(string(observation.Path))
 		}
+		if observation.ErrorKind != "" {
+			failureKind.Store(observation.ErrorKind)
+		}
 	}})
+	var probeErr error
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, n.scheme()+"://"+peer.Addr+"/healthz", nil)
 	if err == nil {
-		resp, probeErr := base.RoundTrip(req)
+		var resp *http.Response
+		resp, probeErr = base.RoundTrip(req)
 		link.RTTMs = float64(time.Since(started).Microseconds()) / 1000
 		if probeErr == nil {
 			_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -159,7 +165,7 @@ func (n *Node) probeTransferPeer(ctx context.Context, peer types.NodeInfo, requi
 		}
 	}
 	if requiredPath != peerhttp.PathUnknown {
-		log.Printf("transfer probe complete source=%d target=%d path=%s available=%t report_status=%d report_error=%v", link.FromNodeID, link.ToNodeID, link.Path, link.Available, reportStatus, reportErr)
+		log.Printf("transfer probe complete source=%d target=%d path=%s available=%t report_status=%d report_error=%v probe_error=%v observation_error=%s", link.FromNodeID, link.ToNodeID, link.Path, link.Available, reportStatus, reportErr, probeErr, failureKind.Load())
 	}
 }
 

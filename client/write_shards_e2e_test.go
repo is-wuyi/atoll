@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,8 @@ func TestUploadRecoveryShardsClientAndDoneSourceEndToEnd(t *testing.T) {
 	plan := shardExecutionPlan(data)
 	var nodes []*node.Node
 	var servers []*httptest.Server
+	var doneMu sync.Mutex
+	done := map[uint64]int{}
 	master := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/files/replication" {
 			sourceAddr := ""
@@ -51,6 +54,16 @@ func TestUploadRecoveryShardsClientAndDoneSourceEndToEnd(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/files/replicated/verified" {
+			var receipt struct {
+				NodeID uint64 `json:"node_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&receipt); err != nil {
+				http.Error(w, "invalid receipt", http.StatusBadRequest)
+				return
+			}
+			doneMu.Lock()
+			done[receipt.NodeID]++
+			doneMu.Unlock()
 			_, _ = io.WriteString(w, `{"marked":true}`)
 			return
 		}
@@ -121,17 +134,21 @@ func TestUploadRecoveryShardsClientAndDoneSourceEndToEnd(t *testing.T) {
 	if err != nil || len(failed) != 0 {
 		t.Fatalf("range upload failed: failed=%v err=%v", failed, err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	// The fixture waits for both receipts and worker exit, not just the visible file.
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		content, readErr := os.ReadFile(filepath.Join(nodes[1].DataDirForTest(), "objects", fmt.Sprintf("%02x", plan.Object.ID%256), fmt.Sprint(plan.Object.ID)))
-		if readErr == nil {
+		doneMu.Lock()
+		bothDone := done[1] > 0 && done[2] > 0
+		doneMu.Unlock()
+		if readErr == nil && bothDone && nodes[1].ShardPullIdleForTest(plan.Object.ID) {
 			if !bytes.Equal(content, data) {
 				t.Fatalf("assembled content=%q", content)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("done source was not pulled: %v", readErr)
+			t.Fatalf("done source was not pulled: content_err=%v done=%v", readErr, done)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

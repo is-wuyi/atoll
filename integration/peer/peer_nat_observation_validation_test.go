@@ -53,6 +53,12 @@ func TestRelayObservationValidationKeepsRetriesAndRejectsFalseSuccess(t *testing
 	if err := validateRelayOnlyObservations(redialSuccess, "node.test:9421", "peer-node", []uint64{42}); err != nil {
 		t.Fatalf("re-dialed request with a matching completed response was rejected: %v", err)
 	}
+	reused := append([]peerhttp.Observation(nil), valid[:3]...)
+	reused = append(reused, valid[3])
+	reused = append(reused, valid[4:]...)
+	if err := validateRelayOnlyObservations(reused, "node.test:9421", "peer-node", []uint64{42}); err != nil {
+		t.Fatalf("response on an existing connection was rejected without a new dial: %v", err)
+	}
 	for _, tc := range []struct {
 		name   string
 		change func([]peerhttp.Observation) []peerhttp.Observation

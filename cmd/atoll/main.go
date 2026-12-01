@@ -172,6 +172,9 @@ func runMaster(args []string, stderr io.Writer) (code int) {
 	writePlanning := fs.Bool("write-planning", false, "由调度器规划新写入（启用状态持久化，重启须保留此开关）")
 	writeReplicas := fs.Int("write-max-replicas", 8, "新写入复制布局搜索上限，不是固定副本数")
 	writeTransfer := fs.Bool("write-transfer-planning", false, "规划上传入口和节点复制路径（需 write-planning；启用状态持久化）")
+	relayUploadBPS := fs.Uint64("relay-upload-bps", 0, "分片恢复 circuit 的 Master 上行预算（bytes/s；三项同时配置才启用）")
+	relayDownloadBPS := fs.Uint64("relay-download-bps", 0, "分片恢复 circuit 的 Master 下行预算（bytes/s；三项同时配置才启用）")
+	relayConcurrency := fs.Int("relay-concurrency", 0, "分片恢复 circuit 的 Master 共享中继并发上限（1-32）")
 	p2p := addP2PFlags(fs)
 	p2pOrigin := fs.String("p2p-origin", "", "用于 peer 证明的精确 HTTPS Master origin（启用 -p2p 时必填）")
 	contentKeyFile := fs.String("content-key-file", "", "secure 内容主密钥文件（加密对象功能启用时必需；不进入数据库/WAL）")
@@ -195,6 +198,15 @@ func runMaster(args []string, stderr io.Writer) (code int) {
 	}
 	if *writeTransfer && !*writePlanning {
 		fmt.Fprintln(stderr, "write transfer planning requires -write-planning")
+		return 1
+	}
+	relayConfigured := *relayUploadBPS != 0 || *relayDownloadBPS != 0 || *relayConcurrency != 0
+	if relayConfigured && !*writePlanning {
+		fmt.Fprintln(stderr, "shard relay budget requires -write-planning")
+		return 1
+	}
+	if relayConfigured && (*relayUploadBPS == 0 || *relayDownloadBPS == 0 || *relayConcurrency < 1 || *relayConcurrency > 32) {
+		fmt.Fprintln(stderr, "relay upload/download budgets and concurrency 1-32 are required together")
 		return 1
 	}
 	outTLS, err := clientTLS(*tlsCA, *tlsSkip)
@@ -374,7 +386,7 @@ func runMaster(args []string, stderr io.Writer) (code int) {
 		startMetaBackupLoop = true
 	}
 	if *writePlanning {
-		if err := srv.EnableWritePlanning(master.WritePlanningConfig{MaxReplicas: *writeReplicas, TransferPlanning: *writeTransfer}); err != nil {
+		if err := srv.EnableWritePlanning(master.WritePlanningConfig{MaxReplicas: *writeReplicas, TransferPlanning: *writeTransfer, RelayBudget: types.TransferBudget{UploadBPS: *relayUploadBPS, DownloadBPS: *relayDownloadBPS, MaxConcurrent: *relayConcurrency}}); err != nil {
 			fmt.Fprintln(stderr, "write planning:", err)
 			return 1
 		}

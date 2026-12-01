@@ -213,6 +213,12 @@ func (s *shardStage) contains(leg types.WriteShardLeg) bool {
 	return false
 }
 
+func (s *shardStage) has(leg types.WriteShardLeg) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.contains(leg)
+}
+
 func (s *shardStage) add(leg types.WriteShardLeg, body io.Reader) error {
 	tmp, err := os.CreateTemp(s.dir, ".part-*")
 	if err != nil {
@@ -387,6 +393,7 @@ func (n *Node) removeShardStages(id uint64) error {
 	root := filepath.Join(n.dataDir, "shard-staging", fmt.Sprintf("%02x", id%256))
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
+		n.shardPullFailures.Delete(id)
 		return nil
 	}
 	if err != nil {
@@ -441,5 +448,6 @@ func (n *Node) removeShardStages(id uint64) error {
 		return err
 	}
 	n.settleCapacity(0, reserved)
+	n.shardPullFailures.Delete(id)
 	return nil
 }

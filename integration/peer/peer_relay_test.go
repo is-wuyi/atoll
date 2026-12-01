@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -97,7 +98,16 @@ func healthzWith(httpc *http.Client, nodeAddr string, path peerhttp.Path, observ
 	if err != nil {
 		return nil, err
 	}
-	return httpc.Do(req)
+	resp, err := httpc.Do(req)
+	if err != nil {
+		return resp, err
+	}
+	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		return resp, readErr
+	}
+	return resp, closeErr
 }
 
 // TestPeerStrictRelayCircuit 严格中继契约：WithPath(PathRelay) 的请求必须真实

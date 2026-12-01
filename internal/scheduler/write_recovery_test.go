@@ -111,6 +111,24 @@ func TestWritePathRecoverySkipsCompletedSource(t *testing.T) {
 	}
 }
 
+func TestWritePathRecoveryRetainsOfflineCompletedSource(t *testing.T) {
+	s, obj, now := transferWorld()
+	s.Nodes[0].Online = false
+	s.Network.Links = []LinkObservation{
+		{From: "client", To: "b", Path: TransferRelay, Available: true, RTTMs: 2, Confidence: 1, ObservedAt: now, ValidUntil: now.Add(time.Minute)},
+	}
+	d, err := PlanWriteRecoveryExactAt(&s, obj, 2, []string{"a", "b"}, []string{"a", "b"}, []string{"a"}, now)
+	if err != nil || d.Plan == nil || d.Transfer == nil {
+		t.Fatalf("offline completed source blocked exact recovery: %+v %v", d, err)
+	}
+	if len(d.Plan.TargetLayout.Replicas) != 2 || !reflect.DeepEqual(d.ConfirmationNodes, []string{"a", "b"}) {
+		t.Fatalf("offline completed source changed accepted layout: %+v", d)
+	}
+	if !reflect.DeepEqual(d.Transfer.UploadTargets, []string{"b"}) || d.Validation == nil || !d.Validation.Passed {
+		t.Fatalf("offline completed source received a new write or failed validation: %+v %+v", d.Transfer, d.Validation)
+	}
+}
+
 func TestWriteRecoveryValidatorRejectsDroppedCompletedCopy(t *testing.T) {
 	s, o, now := writeWorld()
 	d, err := PlanWriteRecoveryAt(&s, o, 2, 2, []string{"a"}, now)

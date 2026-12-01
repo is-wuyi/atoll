@@ -113,6 +113,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	pathOnly := len(req.AvoidPaths) == 1 && req.AvoidPaths[0] == string(peerhttp.PathDirect)
+	log.Printf("write recovery request object=%d expected_epoch=%d failed_nodes=%v avoid_paths=%v retry_shards=%t", old.Object.ID, req.ExpectedEpoch, req.FailedNodes, req.AvoidPaths, req.RetryShards)
 	sameLayout := pathOnly || req.RetryShards
 	avoidPaths := req.AvoidPaths
 	if req.RetryShards {
@@ -122,21 +123,21 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		writePlanningMetaError(w, meta.ErrWritePlanConflict)
 		return
 	}
-	if pathOnly {
+	done := make([]uint64, 0, len(current.Done))
+	for _, id := range current.Done {
+		if !types.ContainsUint64(current.Suspect, id) {
+			done = append(done, id)
+		}
+	}
+	if sameLayout {
 		log.Printf("write path recovery probe requested")
-		s.probeRecoveryCircuit(r.Context(), old)
+		s.probeRecoveryCircuit(r.Context(), old, done)
 		now = time.Now()
 	}
 	snapshot, err := s.store.AutonomySnapshot()
 	if err != nil {
 		writePlanningMetaError(w, err)
 		return
-	}
-	done := make([]uint64, 0, len(current.Done))
-	for _, id := range current.Done {
-		if !types.ContainsUint64(current.Suspect, id) {
-			done = append(done, id)
-		}
 	}
 	snapshot.Capacity, err = s.store.RecoveryPlanningCapacity(snapshot.Capacity, old.Object.ID, old.Layout.Nodes, done, old.Object.StoredSize)
 	if err != nil {
@@ -174,7 +175,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 			n.Online = false
 		}
 		if sameLayout {
-			if n.Online && types.ContainsUint64(old.Layout.Nodes, id) {
+			if (n.Online || types.ContainsUint64(done, id)) && types.ContainsUint64(old.Layout.Nodes, id) {
 				retained = append(retained, n.ID)
 			}
 		} else if n.Online && types.ContainsUint64(current.Done, id) && !types.ContainsUint64(current.Suspect, id) {

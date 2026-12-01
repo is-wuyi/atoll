@@ -94,7 +94,9 @@ func TestAssembleRecoveryShardsRejectsTruncatedAndWrongContent(t *testing.T) {
 func TestPutRecoveryShardUsesContentRange(t *testing.T) {
 	data := []byte("abcdefgh")
 	var ranges []string
+	var connections []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connections = append(connections, r.RemoteAddr)
 		ranges = append(ranges, r.Header.Get("Content-Range"))
 		body, _ := io.ReadAll(r.Body)
 		if r.Header.Get(types.WriteEpochHeader) != "2" || r.Header.Get(types.WriteAttemptHeader) == "" {
@@ -126,6 +128,9 @@ func TestPutRecoveryShardUsesContentRange(t *testing.T) {
 	if len(ranges) != 2 || ranges[0] != "bytes 0-3/8" || ranges[1] != "bytes 4-7/8" {
 		t.Fatalf("wrong content ranges: %v", ranges)
 	}
+	if len(connections) != 2 || connections[0] != connections[1] {
+		t.Fatalf("range responses were not drained for connection reuse: %v", connections)
+	}
 }
 
 func TestUploadRecoveryShardsNotifiesRemoteOnlyTarget(t *testing.T) {
@@ -147,6 +152,18 @@ func TestUploadRecoveryShardsNotifiesRemoteOnlyTarget(t *testing.T) {
 	failed, err := c.uploadRecoveryShards(context.Background(), types.WriteUpload{ID: types.StagingInodeBase + 7, PlanID: "remote-only", Revision: 1}, types.PlanWriteChunkResponse{Plan: plan, Nodes: []types.NodeInfo{{ID: 2, Addr: server.Listener.Addr().String()}}}, data)
 	if err != nil || len(failed) != 0 || calls.Load() != 1 {
 		t.Fatalf("remote-only target was not notified: failed=%v calls=%d err=%v", failed, calls.Load(), err)
+	}
+}
+
+func TestValidateRecoveredWritePlanRetryShardsDoesNotIndexEmptyAvoidPaths(t *testing.T) {
+	data := []byte("abcdefgh")
+	upload := types.WriteUpload{ID: types.StagingInodeBase + 7, PlanID: "retry-shards", Revision: 1}
+	old := pathRecoveryFlowPlan(upload, data, peerhttp.PathRelay, time.Now().Add(time.Minute), 2, 1, "before-retry")
+	next := pathRecoveryFlowPlan(upload, data, peerhttp.PathRelay, old.Recovery.HardUntil, 3, 2, "retry")
+	next.Recovery.RetryShards = true
+	req := types.RecoverWriteChunkRequest{WriteBinding: plannedBinding(upload), ExpectedEpoch: 2, OpID: "retry", RetryShards: true}
+	if err := validateRecoveredWritePlanWithCompleted(old, next, req, true, []uint64{1}); err != nil {
+		t.Fatalf("valid retry shard plan rejected: %v", err)
 	}
 }
 

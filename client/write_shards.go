@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -97,6 +98,31 @@ func (c *Client) assembleRecoveryShards(ctx context.Context, plan types.WriteChu
 	return out, nil
 }
 
+func logShardUpload(observed *transferUploadObservation, leg types.WriteShardLeg, started time.Time, attempt, status int, resultErr error) {
+	path := string(peerhttp.PathUnknown)
+	fallback, upgraded := false, false
+	if observed != nil {
+		observed.mu.Lock()
+		response := observed.response
+		ordinary := observed.ordinary
+		observed.mu.Unlock()
+		path = ordinary
+		if response.Phase == peerhttp.PhaseResponse {
+			path = string(response.Path)
+			fallback, upgraded = response.Fallback, response.FallbackUpgraded
+		}
+		if path == "" {
+			path = string(peerhttp.PathUnknown)
+		}
+	}
+	elapsed := time.Since(started)
+	var goodput uint64
+	if resultErr == nil && elapsed > 0 {
+		goodput = uint64(float64(leg.Size) / elapsed.Seconds())
+	}
+	log.Printf("write shard client target=%d source=%d offset=%d size=%d path=%s fallback=%t fallback_upgraded=%t attempt=%d total_ms=%d goodput_bps=%d status=%d success=%t error=%v", leg.ToNodeID, leg.FromNodeID, leg.Offset, leg.Size, path, fallback, upgraded, attempt, elapsed.Milliseconds(), goodput, status, resultErr == nil, resultErr)
+}
+
 func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload, plan types.WriteChunkPlan, leg types.WriteShardLeg, addr string, data []byte) error {
 	if leg.FromNodeID != 0 || leg.Offset < 0 || leg.Size <= 0 || leg.Offset > int64(len(data))-leg.Size {
 		return errors.New("invalid client shard assignment")
@@ -157,6 +183,7 @@ func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload,
 						err = errors.New("node acknowledged incorrect stored length")
 					}
 				}
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 				resp.Body.Close()
 			}
 		}
@@ -165,6 +192,7 @@ func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload,
 		}
 		cancel()
 		stopProgress()
+		logShardUpload(observed, leg, started, attempt+1, status, err)
 		if err == nil {
 			return nil
 		}

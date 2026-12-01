@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"atoll/pkg/access"
@@ -32,6 +34,10 @@ func parseShardContentRange(value string) (offset, size, total int64, err error)
 		return 0, 0, 0, errShardRange
 	}
 	return start, end - start + 1, total, nil
+}
+
+func (n *Node) shardProgressLock(id uint64) *sync.Mutex {
+	return &n.shardProgressLocks[id%objectLockStripes]
 }
 
 func (n *Node) shardClientLeg(plan *types.WriteShardPlan, offset, size int64) (types.WriteShardLeg, bool) {
@@ -72,23 +78,33 @@ func (n *Node) acceptShard(ctx context.Context, id, writeEpoch uint64, plan type
 			return 0, false, err
 		}
 	}
+	stageStarted := time.Now()
 	if err := stage.add(leg, body); err != nil {
 		if newPart && !stage.contains(leg) {
 			n.settleCapacity(0, leg.Size)
 		}
 		return 0, false, err
 	}
+	stageMS := time.Since(stageStarted).Milliseconds()
+	proofStarted := time.Now()
 	if err := n.reportShardCoverage(ctx, stage, id, writeEpoch); err != nil {
 		return 0, false, err
 	}
+	proofMS := time.Since(proofStarted).Milliseconds()
+	publishStarted := time.Now()
 	size, complete, err := n.completeShard(id, writeEpoch, plan, stage)
+	publishMS := time.Since(publishStarted).Milliseconds()
+	cleanupMS := int64(0)
 	if err == nil && complete {
 		stage.mu.Unlock()
 		locked = false
+		cleanupStarted := time.Now()
 		if err := n.removeShardStages(id); err != nil {
 			return size, false, err
 		}
+		cleanupMS = time.Since(cleanupStarted).Milliseconds()
 	}
+	log.Printf("write shard stage object=%d target=%d source=%d offset=%d stage_ms=%d proof_ms=%d publish_ms=%d cleanup_ms=%d complete=%t", id, leg.ToNodeID, leg.FromNodeID, leg.Offset, stageMS, proofMS, publishMS, cleanupMS, complete)
 	return size, complete, err
 }
 
@@ -164,7 +180,29 @@ func (n *Node) handleShardPut(w http.ResponseWriter, r *http.Request, id uint64)
 		return
 	}
 	defer release()
-	progress, err := n.beginWriteProgress(ctx, plan, writeAttempt)
+	var progress *writeProgressReporter
+	if plan.WriteProgress != nil {
+		progressLock := n.shardProgressLock(id)
+		progressLock.Lock()
+		latestPlan, latestErr := n.replicationPlan(ctx, id)
+		if latestErr == nil {
+			latestErr = admitWriteEpoch(latestPlan.Object, writeEpoch)
+		}
+		if latestErr == nil && (latestPlan.WriteShards == nil || !time.Now().Before(latestPlan.WriteShards.ExpiresAt)) {
+			latestErr = errWriteEpochSuperseded
+		}
+		if latestErr == nil {
+			plan = latestPlan
+			progress, err = n.beginWriteProgress(ctx, plan, writeAttempt)
+		}
+		progressLock.Unlock()
+		if latestErr != nil {
+			httpError(w, http.StatusConflict, "write progress plan is no longer current")
+			return
+		}
+	} else {
+		progress, err = n.beginWriteProgress(ctx, plan, writeAttempt)
+	}
 	if err != nil {
 		httpError(w, http.StatusConflict, "write progress attempt could not be registered")
 		return

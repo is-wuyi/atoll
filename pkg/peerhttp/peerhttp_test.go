@@ -518,10 +518,9 @@ func TestPathMismatchClosesConn(t *testing.T) {
 	}
 }
 
-// TestPathReuseNeverCrosses proves pooled connections cannot carry one request's
-// path to another: every peer request dials fresh, the reported path is the
-// path it actually took, and a mismatch is closed.
-func TestPathReuseNeverCrosses(t *testing.T) {
+// TestPathReuseSeparatedByRequiredPath proves a pinned path reuses only its
+// own pool while response reports still identify the serving connection.
+func TestPathReuseSeparatedByRequiredPath(t *testing.T) {
 	cert := testCert(t, "peer.test")
 	peerLis := listen(t)
 	peerAddr := peerLis.Addr().String()
@@ -551,7 +550,11 @@ func TestPathReuseNeverCrosses(t *testing.T) {
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 	target := "https://" + peerAddr + "/"
 	req := func(p Path) error {
-		_, err := getWith(WithPath(context.Background(), p), client, target)
+		res, err := getWith(WithPath(context.Background(), p), client, target)
+		if res != nil {
+			_, _ = io.Copy(io.Discard, res.Body)
+			_ = res.Body.Close()
+		}
 		return err
 	}
 
@@ -567,20 +570,13 @@ func TestPathReuseNeverCrosses(t *testing.T) {
 	if err := req(PathRelay); err != nil {
 		t.Fatalf("circuit again: %v", err)
 	}
-	// The fifth dial is direct, so a pinned circuit path cannot be met.
-	if err := req(PathRelay); err == nil {
-		t.Fatal("the fifth dial took the direct path, so a pinned circuit path must fail")
-	}
-
-	if got := script.dials.Load(); got != 5 {
-		t.Fatalf("dials = %d, want 5: every peer request must get its own connection", got)
+	if got := script.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want one connection per required path", got)
 	}
 	if got := served.Load(); got != 4 {
-		t.Fatalf("served = %d, want 4: the mismatched connection must not be served", got)
+		t.Fatalf("served = %d, want 4", got)
 	}
-	// The fifth dial took the direct path and was then closed: its failure
-	// report states the path the connection actually took, not the required one.
-	want := []Path{PathDirect, PathRelay, PathDirect, PathRelay, PathDirect}
+	want := []Path{PathDirect, PathDirect, PathRelay, PathRelay, PathDirect, PathRelay}
 	obsMu.Lock()
 	got := append([]Path(nil), obs...)
 	obsMu.Unlock()

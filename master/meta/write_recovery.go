@@ -271,6 +271,9 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 		}
 		free, unclamped := recoveryFreeViews(capacity)
 		for _, id := range choice.Layout.Nodes {
+			if types.ContainsUint64(chunk.Done, id) && !types.ContainsUint64(chunk.Suspect, id) {
+				continue
+			}
 			if err := liveWriteNodeTx(w.tx, id, nodeMaxAge, now); err != nil {
 				return err
 			}

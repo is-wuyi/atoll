@@ -208,6 +208,22 @@ func TestShardRecoveryUsesOnlyPersistedRangeProofs(t *testing.T) {
 	}
 }
 
+func TestRecoverWriteChunkRetainsOfflineDoneSource(t *testing.T) {
+	s, nodes, _, old, req, choice, revision, now := shardRecoveryMetaFixture(t, true)
+	backdateHeartbeatTest(t, s, nodes[0], time.Hour)
+	choice.Recovery.Shards.Legs = []types.WriteShardLeg{
+		{FromNodeID: 0, ToNodeID: nodes[1], Offset: 0, Size: 32, Path: "circuit", BPS: 100},
+		{FromNodeID: 0, ToNodeID: nodes[1], Offset: 32, Size: 32, Path: "circuit", BPS: 100},
+	}
+	out, chunk, err := s.RecoverWriteChunk(WriteActor{}, req, old, choice, revision, time.Hour, now)
+	if err != nil {
+		t.Fatalf("offline done source blocked recovery persistence: %v", err)
+	}
+	if out.Recovery.Epoch != old.Recovery.Epoch+1 || !types.ContainsUint64(chunk.Done, nodes[0]) || !types.SameUint64Set(out.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(out.Confirmations, old.Confirmations) {
+		t.Fatalf("offline done source changed accepted state: %+v %+v", out, chunk)
+	}
+}
+
 func TestShardRecoveryRejectsEstimateBeyondRemainingLease(t *testing.T) {
 	s, nodes, _, old, req, choice, revision, now := shardRecoveryMetaFixture(t, true)
 	choice.Recovery.Shards.EstimatedSeconds = choice.Recovery.Shards.ExpiresAt.Sub(now).Seconds() + 1

@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,42 @@ func TestRecoveryProbeCooldown(t *testing.T) {
 	}
 	if !s.allowRecoveryProbe(2, 3, now.Add(3*time.Second)) {
 		t.Fatal("recovery probe cooldown did not expire")
+	}
+}
+
+func TestRecoveryProbeIncludesDoneSourceWithoutLegacyNodeLeg(t *testing.T) {
+	f := newWritePathRecoveryHTTPFixture(t)
+	f.srv.nodeHTTPClient(time.Second)
+	addresses := map[string]uint64{}
+	for _, id := range f.nodes {
+		node, err := f.store.GetNode(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addresses[node.Addr] = id
+	}
+	var probes []string
+	f.srv.nodeTransport.Fallback = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var input struct {
+			TargetID uint64 `json:"target_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			return nil, err
+		}
+		sourceID := addresses[r.URL.Host]
+		probes = append(probes, fmt.Sprintf("%d>%d", sourceID, input.TargetID))
+		now := time.Now()
+		if err := f.srv.RecordTransferObservation(types.TransferObservation{FromNodeID: sourceID, ToNodeID: input.TargetID, Path: string(peerhttp.PathRelay), Available: true, RTTMs: 1, ObservedAt: now}, now); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"recorded":true}`)), Request: r}, nil
+	})
+	plan := f.plan
+	plan.Transfer.Legs = []types.WriteTransferLeg{{ToNodeID: f.nodes[0], Path: "direct", BPS: 100}, {ToNodeID: f.nodes[1], Path: "direct", BPS: 100}}
+	f.srv.probeRecoveryCircuit(context.Background(), plan, []uint64{f.nodes[0]})
+	want := fmt.Sprintf("%d>%d", f.nodes[0], f.nodes[1])
+	if len(probes) != 1 || probes[0] != want {
+		t.Fatalf("done source was not probed without a legacy node leg: got=%v want=%s", probes, want)
 	}
 }
 

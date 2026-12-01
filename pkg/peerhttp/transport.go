@@ -446,12 +446,13 @@ func reporterFrom(ctx context.Context) *Reporter {
 // and Host unchanged, so every existing origin, scheme and Host check above it
 // applies to the same request. Transport is safe for concurrent use.
 type Transport struct {
-	base     *http.Transport // master origin: the caller's transport, untouched
-	peer     *http.Transport // peers: peer dial, no proxy, no pooling
-	scheme   string          // pinned master scheme, "" pins nothing
-	master   string          // pinned master canonical "host:port", "" pins nothing
-	resolver Resolver
-	reporter atomic.Pointer[Reporter]
+	base      *http.Transport // master origin: the caller's transport, untouched
+	peer      *http.Transport // unpinned peers: actual paths are identified per connection
+	peerPaths map[Path]*http.Transport
+	scheme    string // pinned master scheme, "" pins nothing
+	master    string // pinned master canonical "host:port", "" pins nothing
+	resolver  Resolver
+	reporter  atomic.Pointer[Reporter]
 }
 
 // Option configures a Transport. Options are order-independent.
@@ -516,14 +517,31 @@ func NewTransport(base *http.Transport, options ...Option) (*Transport, error) {
 		return nil, err
 	}
 	t := &Transport{base: base, scheme: scheme, master: master, resolver: c.resolver}
+	t.peer = t.newPeerTransport(base)
+	t.peerPaths = map[Path]*http.Transport{}
+	for _, path := range []Path{PathDirect, PathRelay, PathHTTPS} {
+		t.peerPaths[path] = t.newPeerTransport(base)
+	}
+	return t, nil
+}
+
+func (t *Transport) newPeerTransport(base *http.Transport) *http.Transport {
 	p := base.Clone()
-	p.Proxy = nil // a peer request must never be handed to a proxy
-	// No pooling: pooled connections cannot report the path they took.
-	p.DisableKeepAlives = true
+	p.Proxy = nil
+	p.DisableKeepAlives = false
+	p.MaxIdleConnsPerHost = 4
 	p.DialContext = t.peerDial
 	p.DialTLSContext = t.dialPeerTLS
-	t.peer = p
-	return t, nil
+	return p
+}
+
+func (t *Transport) transportFor(ctx context.Context) *http.Transport {
+	if required, ok := RequiredPath(ctx); ok {
+		if pool := t.peerPaths[required]; pool != nil {
+			return pool
+		}
+	}
+	return t.peer
 }
 
 // CloseIdleConnections closes idle connections on both the master and the peer
@@ -531,6 +549,9 @@ func NewTransport(base *http.Transport, options ...Option) (*Transport, error) {
 func (t *Transport) CloseIdleConnections() {
 	t.base.CloseIdleConnections()
 	t.peer.CloseIdleConnections()
+	for _, pool := range t.peerPaths {
+		pool.CloseIdleConnections()
+	}
 }
 
 // Close closes idle connections. It satisfies http.RoundTripper.
@@ -596,7 +617,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Without an observer no diagnostic meta, trace or body wrapper is added.
 	reporter := t.requestReporter(req.Context())
 	if reporter == nil {
-		return t.peer.RoundTrip(req)
+		return t.transportFor(req.Context()).RoundTrip(req)
 	}
 	if responseReporterFrom(req.Context()) != nil {
 		req = req.WithContext(WithReporter(req.Context(), reporter))
@@ -624,7 +645,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// response that already went out on another one. WithClientTrace composes
 	// with any trace the caller set.
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: meta.markGotConn})
-	res, err := t.peer.RoundTrip(req.WithContext(ctx))
+	res, err := t.transportFor(req.Context()).RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		// A failed dial already reported itself as PhaseDial; a failure after
 		// an accepted dial — a TLS handshake failure or a response header
@@ -659,8 +680,9 @@ func (t *Transport) dialPeerTLS(ctx context.Context, network, addr string) (net.
 		return nil, err
 	}
 	config := &tls.Config{}
-	if t.peer.TLSClientConfig != nil {
-		config = t.peer.TLSClientConfig.Clone()
+	pool := t.transportFor(ctx)
+	if pool.TLSClientConfig != nil {
+		config = pool.TLSClientConfig.Clone()
 	}
 	if config.ServerName == "" {
 		host, _, err := net.SplitHostPort(addr)
@@ -673,7 +695,7 @@ func (t *Transport) dialPeerTLS(ctx context.Context, network, addr string) (net.
 	config.NextProtos = nil
 	secured := tls.Client(conn, config)
 	handshake := ctx
-	if timeout := t.peer.TLSHandshakeTimeout; timeout > 0 {
+	if timeout := pool.TLSHandshakeTimeout; timeout > 0 {
 		var stop context.CancelFunc
 		handshake, stop = context.WithTimeout(ctx, timeout)
 		defer stop()

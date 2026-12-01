@@ -19,29 +19,58 @@ import (
 )
 
 type shardNodeFixture struct {
-	node      *Node
-	server    *httptest.Server
-	masterURL string
-	objectID  uint64
-	done      *atomic.Int64
-	proofs    *atomic.Int64
-	failures  *atomic.Int64
-	planMu    sync.RWMutex
-	plan      types.ReplicationPlan
+	node           *Node
+	server         *httptest.Server
+	masterURL      string
+	objectID       uint64
+	done           *atomic.Int64
+	proofs         *atomic.Int64
+	failures       *atomic.Int64
+	rejectFailures atomic.Bool
+	beginAttempts  *atomic.Int64
+	planReads      *atomic.Int64
+	releasePlans   chan struct{}
+	planMu         sync.RWMutex
+	plan           types.ReplicationPlan
 }
 
 func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 	t.Helper()
 	objectID := uint64(types.StagingInodeBase<<8 + 17)
-	f := &shardNodeFixture{objectID: objectID, done: &atomic.Int64{}, proofs: &atomic.Int64{}, failures: &atomic.Int64{}}
+	f := &shardNodeFixture{objectID: objectID, done: &atomic.Int64{}, proofs: &atomic.Int64{}, failures: &atomic.Int64{}, beginAttempts: &atomic.Int64{}, planReads: &atomic.Int64{}}
 	expires := time.Now().Add(time.Minute)
 	f.plan = types.ReplicationPlan{Protocol: types.WriteIntegrityProtocol, Object: types.ObjectIntegrity{ObjectID: objectID, Size: int64(len(data)), ChecksumKnown: true, Checksum: types.CRC32C(data), Replicas: []uint64{1}, WriteEpoch: 2}, WriteTransfer: &types.WriteTransferPlan{UploadTargets: []uint64{1}, ExpiresAt: expires, Legs: []types.WriteTransferLeg{{ToNodeID: 1, Path: "circuit", BPS: 100}}}, WriteShards: &types.WriteShardPlan{Version: types.WriteShardRecoveryVersion, ExpiresAt: expires, EstimatedSeconds: 1, Legs: []types.WriteShardLeg{{FromNodeID: 0, ToNodeID: 1, Offset: 0, Size: 4, Path: "circuit", BPS: 100}, {FromNodeID: 0, ToNodeID: 1, Offset: 4, Size: 4, Path: "circuit", BPS: 100}}}}
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/files/replication":
+			read := f.planReads.Add(1)
+			if f.releasePlans != nil && read <= 2 {
+				<-f.releasePlans
+			}
 			f.planMu.RLock()
-			_ = json.NewEncoder(w).Encode(f.plan)
+			raw, _ := json.Marshal(f.plan)
 			f.planMu.RUnlock()
+			var plan types.ReplicationPlan
+			if err := json.Unmarshal(raw, &plan); err != nil {
+				t.Errorf("clone replication plan: %v", err)
+			}
+			if plan.WriteProgress != nil {
+				plan.WriteProgress.Attempt = uint64(f.beginAttempts.Load())
+			}
+			_ = json.NewEncoder(w).Encode(plan)
+		case "/files/writes/progress/begin":
+			var req types.BeginWriteProgressRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("invalid progress begin: %v", err)
+			}
+			expected := f.beginAttempts.Load()
+			if req.ExpectedAttempt != uint64(expected) || !f.beginAttempts.CompareAndSwap(expected, expected+1) {
+				http.Error(w, "attempt conflict", http.StatusConflict)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(types.BeginWriteProgressResponse{Attempt: uint64(expected + 1), AttemptToken: fmt.Sprintf("wp1_%032x", expected+1)})
+		case "/files/writes/progress":
+			_, _ = io.WriteString(w, `{"recorded":true}`)
 		case "/files/writes/shards":
 			var report types.WriteShardCoverageReport
 			if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.ObjectID != objectID || report.NodeID != 1 || len(report.Ranges)+len(report.FailedSources) == 0 {
@@ -50,6 +79,10 @@ func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 			f.proofs.Add(1)
 			if len(report.FailedSources) > 0 {
 				f.failures.Add(1)
+				if f.rejectFailures.Load() {
+					http.Error(w, "master unavailable", http.StatusServiceUnavailable)
+					return
+				}
 			}
 			_, _ = io.WriteString(w, `{"recorded":true}`)
 		case "/files/replicated/verified":
@@ -226,6 +259,44 @@ func TestShardStageDoesNotMixEpochs(t *testing.T) {
 	}
 }
 
+func (f *shardNodeFixture) putStatus(t *testing.T, offset int64, body []byte) int {
+	t.Helper()
+	code, _ := f.put(t, offset, int64(len(body)), 8, body, 2)
+	return code
+}
+
+func TestShardPutSerializesConcurrentProgressAttempts(t *testing.T) {
+	data := []byte("abcdefgh")
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.WriteProgress = &types.WriteProgressState{HardUntil: time.Now().Add(time.Minute)}
+	})
+	f.releasePlans = make(chan struct{})
+	var wg sync.WaitGroup
+	statuses := make([]int, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			statuses[i] = f.putStatus(t, int64(i*4), data[i*4:i*4+4])
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for f.planReads.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(f.releasePlans)
+	wg.Wait()
+	for _, status := range statuses {
+		if status != http.StatusPartialContent && status != http.StatusCreated {
+			t.Fatalf("concurrent progress registration failed: statuses=%v", statuses)
+		}
+	}
+	if f.beginAttempts.Load() != 2 || f.done.Load() != 1 {
+		t.Fatalf("attempts=%d done=%d, want 2/1", f.beginAttempts.Load(), f.done.Load())
+	}
+}
+
 func TestShardPutSupportsOutOfOrderAndIdempotentRetry(t *testing.T) {
 	data := []byte("abcdefgh")
 	f := newShardNodeFixture(t, data)
@@ -384,6 +455,81 @@ func TestShardPullReportsFailedSourceAfterBoundedAttempts(t *testing.T) {
 	if calls.Load() != 3 || f.objectExists() {
 		t.Fatalf("unbounded retry or partial publication: calls=%d object=%t", calls.Load(), f.objectExists())
 	}
+	f.node.pullAssignedShards(f.objectID)
+	f.node.pullAssignedShards(f.objectID)
+	if calls.Load() != 3 || f.failures.Load() != 1 {
+		t.Fatalf("duplicate notifications restarted a failed epoch: calls=%d reports=%d", calls.Load(), f.failures.Load())
+	}
+	f.updatePlan(func() { f.plan.Object.WriteEpoch = 3 })
+	f.node.pullAssignedShards(f.objectID)
+	if calls.Load() != 6 || f.failures.Load() != 2 {
+		t.Fatalf("new epoch did not permit a bounded replan: calls=%d reports=%d", calls.Load(), f.failures.Load())
+	}
+}
+
+func TestShardPullDoesNotCacheUnreportedFailure(t *testing.T) {
+	data := []byte("abcdefgh")
+	var calls atomic.Int64
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer source.Close()
+	f := newShardNodeFixture(t, data)
+	f.rejectFailures.Store(true)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		f.plan.WriteShards.Legs[1].FromNodeID = 2
+	})
+	if code, _ := f.put(t, 0, 4, 8, data[:4], 2); code != http.StatusPartialContent {
+		t.Fatalf("client partial status=%d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for (f.failures.Load() == 0 || !f.node.ShardPullIdleForTest(f.objectID)) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if f.failures.Load() != 3 || calls.Load() != 3 {
+		t.Fatalf("initial bounded attempts did not finish: reports=%d calls=%d", f.failures.Load(), calls.Load())
+	}
+	f.node.pullAssignedShards(f.objectID)
+	if f.failures.Load() != 6 || calls.Load() != 6 {
+		t.Fatalf("unreported failure blocked a new bounded attempt: reports=%d calls=%d", f.failures.Load(), calls.Load())
+	}
+}
+
+func TestShardPullSkipsPersistedRanges(t *testing.T) {
+	data := []byte("abcdefgh")
+	var calls atomic.Int64
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if got := r.Header.Get("Range"); got != "bytes=4-7" {
+			t.Errorf("persisted range was fetched again: %s", got)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 4-7/%d", len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[4:])
+	}))
+	defer source.Close()
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source.URL, "http://")}}
+		for i := range f.plan.WriteShards.Legs {
+			f.plan.WriteShards.Legs[i].FromNodeID = 2
+		}
+	})
+	stage, err := f.node.openShardStage(f.objectID, 2, f.plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.add(f.plan.WriteShards.Legs[0], bytes.NewReader(data[:4])); err != nil {
+		t.Fatal(err)
+	}
+	f.node.pullAssignedShards(f.objectID)
+	if calls.Load() != 1 || !f.objectExists() || f.done.Load() != 1 {
+		t.Fatalf("pull did not resume from persisted coverage: calls=%d object=%t done=%d", calls.Load(), f.objectExists(), f.done.Load())
+	}
 }
 
 func TestShardPullNewEpochCancelsOldSource(t *testing.T) {
@@ -426,6 +572,64 @@ func TestShardPullNewEpochCancelsOldSource(t *testing.T) {
 	}
 	if f.objectExists() {
 		t.Fatal("blocked sources published an object")
+	}
+}
+
+func TestShardPullRunsDifferentPairsConcurrently(t *testing.T) {
+	data := []byte("abcdefgh")
+	started := make(chan uint64, 2)
+	release := make(chan struct{})
+	newSource := func(id uint64, offset int64, part []byte) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- id
+			<-release
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+int64(len(part))-1, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(part)
+		}))
+	}
+	source2 := newSource(2, 0, data[:4])
+	defer source2.Close()
+	source3 := newSource(3, 4, data[4:])
+	defer source3.Close()
+	f := newShardNodeFixture(t, data)
+	f.updatePlan(func() {
+		f.plan.Object.Replicas = []uint64{1, 2, 3}
+		f.plan.Sources = []types.NodeInfo{{ID: 2, Addr: strings.TrimPrefix(source2.URL, "http://")}, {ID: 3, Addr: strings.TrimPrefix(source3.URL, "http://")}}
+		f.plan.WriteShards.Legs[0].FromNodeID = 2
+		f.plan.WriteShards.Legs[1].FromNodeID = 3
+	})
+	req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/objects/%d", f.server.URL, f.objectID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(types.WriteEpochHeader, "2")
+	req.Header.Set(types.WriteShardPullHeader, "true")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("pull notification status=%d", resp.StatusCode)
+	}
+	seen := map[uint64]bool{}
+	for len(seen) < 2 {
+		select {
+		case id := <-started:
+			seen[id] = true
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("pairs started serially: %v", seen)
+		}
+	}
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.objectExists() || f.done.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("parallel sources did not complete the object")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
