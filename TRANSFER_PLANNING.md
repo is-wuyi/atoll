@@ -67,7 +67,9 @@ CLI 的节点、客户端 put 和 mount 支持 `-upload-bps`、`-download-bps`�
 
 `client.SetPeerResolver` 与 `node.SetPeerResolver` 仅接受 secure HTTPS 装配，Resolver 必须绑定实际期待的 peer 身份与地址。单请求可要求 `direct` 或 `circuit`，不满足则失败；路径未知不能冒称直连。Master 控制换票保持原精确 origin，并剥离数据路径要求和数据观测回调。
 
-当前 `atoll` CLI 尚未自动建立 libp2p host、发布 peer 地址或完成设备身份到 PeerID 的生产发现与撤销同步。libp2p 仍在独立原型模块，生产栈接线在 `prototypes/peertransport-production` 的隔离真实组件测试中验证；不能因此说正式部署已经去 EasyTier。Peer 路径暂不复用 HTTP 连接，防止不同路径要求共用连接导致记录失真；后续需按已验证路径分池优化。
+当前 `atoll` CLI 尚未自动建立 libp2p host、发布 peer 地址或完成设备身份到 PeerID 的生产发现与撤销同步。libp2p 仍在独立原型模块，生产栈接线在 `prototypes/peertransport-production` 的隔离真实组件测试中验证；不能因此说正式部署已经去 EasyTier。Peer HTTP 连接按 `direct`、`circuit`、普通 HTTPS 和未指定路径分池复用，目标地址仍由 `net/http` 隔离；`GotConn` 将每次响应绑定到实际连接，不能让 pinned direct 复用 circuit 空闲连接。分片 worker 在同一 pair 内顺序使用连接，不同 pair 有界并行。
+
+分片拉取先跳过持久 staging 中已有的 Range，避免重复通知造成重复下载。每个来源最多三次尝试；只有 Master 成功记录失败后才阻断同 epoch 的后续通知，防止“每个 206 都重新三轮”的伪有界重试。新 epoch 或 staging 清理会解除该阻断，报告未持久化时仍允许新的有界尝试。逐腿日志分别记录实际 path、fallback、fallback_upgraded、首字节/总耗时和成功 goodput，失败字节不换算吞吐。
 
 ## 测速修正
 

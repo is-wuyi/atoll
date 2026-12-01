@@ -4,16 +4,16 @@
 
 ## 当前结论
 
-- 当前主阶段：**M1 与同布局慢路径恢复已取得限定 L3；M3.2 的 #5 已形成多源分片恢复 L2 执行闭环，下一项是 #6 指定隔离真机验收**。自我限速、单 Client 文件准入、实测路径排序和有界 direct→circuit 恢复均有真机证据，但性能目标未达成。
-- 当前基线：`62fd12a5b137fc4c6472bb3d72ce626853325d23`（#5 多源分片恢复执行闭环）。
-- 当前位置：全部小文件档及 64/128 MiB 已闭合，单 Client 并发 8 全部双 Done。恢复执行层已覆盖真实 Range、多源供货、私有磁盘 staging、重启续传、容量/退休回收、持久 range 证明、失败来源有界重分配和纯远端目标拉取。**这些不构成首传 swarm、指定 NAS 的 L3、持续慢链路吞吐或默认自治完成。**
+- 当前主阶段：**M1、同布局慢路径恢复与 M3.2 多源分片恢复均已取得限定 L3；下一项是 #7 首传分片 swarm**。自我限速、单 Client 文件准入、实测路径排序、有界 direct→circuit 恢复及断源重分配均有真机证据，但持续性能目标未达成。
+- 当前基线：`363717a7b1e1294bd624e1101930681294d15c15`（多源分片恢复并行、断源有界重试及限定 L3）。
+- 当前位置：全部小文件档及 64/128 MiB 已闭合，单 Client 并发 8 全部双 Done。恢复执行层已覆盖真实 Range、多源供货、私有磁盘 staging、重启续传、容量/退休回收、持久 range 证明、失败来源有界重分配和纯远端目标拉取；16 MiB 真机断源后完成 epoch 3 双 Done 与完整明文哈希，提交后旧计划换票被 403 围栏。**这些不构成首传 swarm、持续慢链路吞吐或默认自治完成。**
 - 不把各能力状态平均成百分比，也不根据代码量估计发布日期。距离由下面尚未通过的验收门表示。
 
 ## 管理与执行入口
 
 - [项目管理与证据约定](docs/PROJECT_MANAGEMENT.md)：仓库保存技术事实，[Atoll Roadmap](https://github.com/users/is-wuyi/projects/2) 管理工作流，Milestones 管理验收门。
 - [ADR 索引](docs/adr/README.md)：分片 swarm、确定性安全内核与有界学习、方向性中继成本、单主灾备等长期决定。
-- [M3.2 恢复场景多源分片补副本](https://github.com/is-wuyi/atoll/milestone/2)：#4 计划与验证器已达 L1；#5 执行器形成 L2 闭环，随后 #6 限定 L3、#7 首传 swarm、#8 连续性能。
+- [M3.2 恢复场景多源分片补副本](https://github.com/is-wuyi/atoll/milestone/2)：#4 计划与验证器、#5 执行器 L2、#6 指定 NAS 限定 L3 均已完成；后续由 #7 首传 swarm、#8 连续性能推进。
 
 ## 状态定义
 
@@ -34,7 +34,7 @@ L3 是限定证据，不等于可默认开启。发生回归时记录当前阻�
 | M0 安全对象基线 | 不可变对象、AEAD、精确确认集合、完整回读、权限和撤销在后续修改中持续通过 | 已有多轮 L3 证据；作为每批回归前置，不视为永久免检 |
 | M1 连续数据面 | 同一客户端连续多份 1 MiB 的 1/2/4/8 文件并发上传与下载，以及 64/128 MiB 完整上传/下载；记录实际路径、完整哈希、指定 Done，失败不计速度 | **限定 L3 已通过**。29663/29651 配对全部小文件档及 64/128 MiB 完整，35 上传双 Done、35 下载哈希合格，97 direct/2 circuit，507=0；仍需重复样本和 direct/中继对照 |
 | M2 零配置资源模型 | 无需手填 announce、故障域、headroom 或带宽套餐；自动发现候选并校准能力，未知时保守降级且不虚报独立性/吞吐 | 自动候选与中心接线已有 L3；故障域、保护余量和预算仍需人工资料，整体未闭环 |
-| M3 文件级传输调度 | 文件任务、块、入口、下载选源和跨客户端公平性分层协调；根据实测完成成本调整并发，不降低确认条件 | 单 Client 文件准入与同布局 direct→circuit 恢复取得限定 L3，多源分片恢复形成 L2 执行闭环。指定 NAS 的 #6 L3、首传 swarm、连续并发性能、跨 Client、多块准入和下载文件级调度仍未完成 |
+| M3 文件级传输调度 | 文件任务、块、入口、下载选源和跨客户端公平性分层协调；根据实测完成成本调整并发，不降低确认条件 | 单 Client 文件准入、同布局 direct→circuit 恢复与多源分片恢复取得限定 L3。首传 swarm、连续并发性能、跨 Client、多块准入和下载文件级调度仍未完成 |
 | M4 自治保护生命周期 | 默认安全的增加/缩减/迁移、冷数据 EC/COW、容量对账、不确定预留释放、回滚和长期扫描；全程保持旧对象可恢复 | 当前自动保护默认关闭且仅增加副本；EC/COW、缩减、回滚和对账执行器未完成 |
 | M5 中心容灾与自动接管 | 加密备份、用户恢复包、全损重建之后，单主故障可自动接管且不会出现双主写入 | 加密备份与全损恢复已有验收；自动选主/接管未实现 |
 | M6 默认自治总验收 | M0–M5 在目标规模的混合 NAS、离线/重启/慢链路和中心故障下连续通过；新安装无需人工调度资料 | 未达到。只有 M1–M5 都有对应证据后才能进入此阶段 |
@@ -47,8 +47,8 @@ L3 是限定证据，不等于可默认开启。发生回归时记录当前阻�
 | 连续小文件与大文件读写 | L3：全部小文件档与 64/128 MiB 完整，35 上传双 Done、35 下载哈希合格，direct 为主 | 重复样本、direct/EasyTier/raw-TCP 逐跳对照及尾延迟 | [P2P 验收](P2P_ACCEPTANCE.md)、[全链路验收证据](scripts/transferlab/evidence/2026-11-25-upload-admission-accepted.json) |
 | 自动 P2P 候选、直连、打洞与中继 | 限定 L3：direct 已可用，实测选择改为 goodput 优先；同布局 direct→circuit 恢复已完成双 Done 和哈希验收 | 恢复数据源复用、连续并发性能、扩大 NAT 配对；不将受控窗口或单次 circuit/direct 速度外推普遍最优 | [P2P 验收](P2P_ACCEPTANCE.md)、[路径恢复证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json) |
 | 新写布局与精确确认 | L3，限定计划写入 | 连续负载下保持可行规划和双确认闭环 | [计划写入](WRITE_PLANNING.md)、[拓扑传输](TRANSFER_PLANNING.md) |
-| 同布局慢路径恢复 | 限定 L3：epoch 2 circuit、精确 layout/confirmations、原 HardUntil、双 Done 和明文哈希通过 | 多源分片恢复计划/执行与限定 L3，随后首传 swarm、连续并发和更多 NAT 配对；普通读取恢复未闭合 | [P2P 验收](P2P_ACCEPTANCE.md)、[脱敏证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json) |
-| 多源分片恢复 | L2：真实 Range、多源供货、磁盘 staging/重启、持久证明、失败源重分配与纯远端拉取通过本地真实组件测试 | #6 指定 NAS 限定 L3、持续慢源与完整明文哈希；随后首传 swarm | [拓扑传输](TRANSFER_PLANNING.md)、[P2P 验收](P2P_ACCEPTANCE.md)、[Issue #5](https://github.com/is-wuyi/atoll/issues/5) |
+| 同布局慢路径恢复 | 限定 L3：epoch 2 circuit、精确 layout/confirmations、原 HardUntil、双 Done 和明文哈希通过 | 首传 swarm、连续并发和更多 NAT 配对；普通读取恢复未闭合 | [P2P 验收](P2P_ACCEPTANCE.md)、[脱敏证据](scripts/transferlab/evidence/2026-11-29-write-path-recovery.json) |
+| 多源分片恢复 | 限定 L3：16 MiB 客户端/Done-source 各 128 腿，断源后 epoch 3 双 Done、明文哈希及同 epoch 三次有界失败通过；旧计划换票 403 | #7 首传 swarm；持续慢源、连续性能与更多 NAS/NAT 配对 | [拓扑传输](TRANSFER_PLANNING.md)、[P2P 验收](P2P_ACCEPTANCE.md)、[L3 脱敏证据](scripts/transferlab/evidence/2026-12-01-write-shard-recovery.json) |
 | 文件级上传/下载调度 | L3：单 Client 并发 8 全部双 Done，两个准入波次；Reader/挂载释放已覆盖 | 补跨 Client、多块准入、下载观测/选源与公平性 | [拓扑传输](TRANSFER_PLANNING.md)、[全链路验收证据](scripts/transferlab/evidence/2026-11-25-upload-admission-accepted.json) |
 | 传输中反馈、有界续租与换源 | 指定慢链路/断源场景有 L3 | 在连续多文件和大文件中验证尾延迟、恢复及跨客户端预算 | [自治说明](AUTONOMY.md) |
 | 节点故障域、headroom 与带宽资料 | 自动网络候选有 L3；资源资料仍为人工输入 | 自动校准及未知输入的保守策略 | [自治说明](AUTONOMY.md)、[拓扑传输](TRANSFER_PLANNING.md) |
@@ -65,6 +65,13 @@ L3 是限定证据，不等于可默认开启。发生回归时记录当前阻�
 5. 每个开发批次结束后更新“当前结论”、能力证据和下一验收门；只有用户明确批准默认开启或部署时，才可把 L3 写成 L4。
 
 ## 批次日志
+
+### 2026-12-01：多源分片恢复限定 L3 与断源有界重试
+
+- `363717a7b1e1294bd624e1101930681294d15c15` 完成 pair 级并行、实际路径/逐腿计时、离线 Done 保留、票据目录刷新和断源有界重试。真机发现重复 206 通知会重启三轮失败并重复拉取后，增加同 epoch 失败屏障和持久 Range 跳过；只有 Master 记录失败才阻断，新 epoch 或清理解除，未持久化报告不造成永久停滞。
+- r23 的 16 MiB 对象在 epoch 2 由客户端与 Done-source 各供 128 个 AEAD record 分片。真实停源后仅一组三次失败，`retry_shards` 进入 epoch 3，恢复源进程后提交；恢复 595.042 秒、回读 4.997 秒，layout/confirmations/HardUntil 不变，双 Done 和完整明文 SHA-256 通过。`3f31953f165f6153d0b2feb6696af5cc013da0d6` 增加 r25 旧 epoch 重放，实际为换票层 `ticket_http_403`，随后同 session 回读和状态查询通过，不冒称节点 409。
+- 全部 23 个根模块包最终分组 race 与 `go vet ./...` 通过；Master 409.479 秒、integration/peer 438.829 秒、cmd/atoll 52.808 秒、node 60.871 秒。早期竞争条件下的超时、r22 的 21 次失败调用及 r24 的围栏分类失败均保留在 [脱敏证据](scripts/transferlab/evidence/2026-12-01-write-shard-recovery.json)。
+- #6 达到指定隔离 NAS 的限定 L3，下一门是 #7 首传 swarm；持续慢链路吞吐、连续性能、普通读取恢复、跨 Client 和默认自治未完成。三台隔离目录、临时凭据入口及 runtime 规则已清理，未合并 main、未部署现网。
 
 ### 2026-11-30：多源分片恢复形成 L2 执行闭环
 

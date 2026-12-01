@@ -1,0 +1,138 @@
+{
+  "format": "atoll-write-shard-recovery-evidence/1",
+  "date": "2026-12-01",
+  "source_commit": "363717a7b1e1294bd624e1101930681294d15c15",
+  "acceptance_test_commit": "3f31953f165f6153d0b2feb6696af5cc013da0d6",
+  "run_id": "8b92ee7b-b175-470b-9368-c87960f9463f/r23+r25",
+  "scope": "limited_L3_isolated_multi_source_shard_recovery_and_source_failure_reassignment",
+  "topology": {
+    "master": "isolated HTTPS Master and P2P relay on the VPS",
+    "client": "one process, one session, one peer and one Client on the VPS",
+    "source_node_id": 2,
+    "pending_node_id": 3,
+    "layout": [2, 3],
+    "confirmations": [2, 3],
+    "required_confirmations": 2,
+    "encoding": "aead-record-v1"
+  },
+  "implementation": {
+    "pair_execution": "ranges are sequential within a (source,target,path) pair and bounded-concurrent across pairs",
+    "connection_observation": "peer HTTP pools separate direct, circuit, ordinary HTTPS and unspecified paths; responses bind the serving connection",
+    "source_eligibility": "Done and persistently proven partial sources are distinct from pending targets; offline Done remains durable evidence",
+    "bounded_retries": "a terminally failed epoch is suppressed only after Master persists the failure; a new epoch or cleanup releases it",
+    "restart_resume": "persisted staging ranges are skipped instead of downloaded again",
+    "security": "layout, confirmations, HardUntil, WriteEpoch, AEAD, production timeouts and receipt fencing were not relaxed"
+  },
+  "r23_source_failure": {
+    "object_id": 1099511634176,
+    "logical_size": 16777216,
+    "stored_size": 16785664,
+    "initial_epoch": 1,
+    "multi_source_epoch": 2,
+    "final_epoch": 3,
+    "initial_shard_legs": {
+      "count": 256,
+      "client": 128,
+      "done_source_node_2": 128,
+      "path": "circuit",
+      "fallback": false,
+      "fallback_upgraded": false
+    },
+    "fault": {
+      "kind": "verified SIGTERM to the isolated source process after real source progress",
+      "source_progress_offset": 2229346,
+      "first_failed_offset": 3016174,
+      "failed_fetch_calls": 3,
+      "attempts": [
+        {"attempt": 1, "path": "circuit", "result": "source stream reset", "goodput_bps": 0},
+        {"attempt": 2, "path": "unknown", "result": "relay dial failed", "goodput_bps": 0},
+        {"attempt": 3, "path": "unknown", "result": "relay dial failed", "goodput_bps": 0}
+      ],
+      "duplicate_notifications_restarted_failed_epoch": false
+    },
+    "reassignment": {
+      "request": "expected_epoch=2 retry_shards=true",
+      "new_epoch": 3,
+      "client_refill_started_at_offset": 0,
+      "source_restarted_for_commit": true,
+      "layout_unchanged": true,
+      "confirmations_unchanged": true,
+      "hard_until_unchanged": true
+    },
+    "results": {
+      "initial_source_seconds": 9.331950803,
+      "recovery_seconds_including_fault_and_replanning": 595.042185837,
+      "commit_seconds": 0.008474054,
+      "readback_seconds": 4.997444264,
+      "double_done": true,
+      "done": [2, 3],
+      "plaintext_sha256_ok": true,
+      "test_exit": 0,
+      "orchestrator_exit": 0,
+      "strict_assertions": ["failed_fetch_calls=3", "final_epoch=3"]
+    },
+    "private_report_sha256": "7e3dfd8dabe2eceaf052ef38263c18ab529255e26c59d6e185e80286371b0a30"
+  },
+  "r25_late_epoch_fence": {
+    "logical_size": 1048576,
+    "stored_size": 1049104,
+    "shard_count": 16,
+    "initial_epoch": 1,
+    "final_epoch": 2,
+    "initial_source_seconds": 4.912491936,
+    "recovery_seconds": 20.137137457,
+    "commit_seconds": 0.003131303,
+    "readback_seconds": 1.666890773,
+    "late_epoch_1_write": {
+      "accepted": false,
+      "fence": "ticket_http_403",
+      "note": "Master denied ticket issuance for the completed old plan; the request did not reach the node, so this is not reported as node HTTP 409. Subsequent readback and status queries succeeded with the same session."
+    },
+    "double_done": true,
+    "done": [2, 3],
+    "layout_unchanged": true,
+    "hard_until_unchanged": true,
+    "plaintext_sha256_ok": true,
+    "test_exit": 0,
+    "private_report_sha256": "9d3f2be2f1ec520b4bbfac21ee92c8092a9d5fbbeff3d448da0cdfa4fb938f0e"
+  },
+  "verification": {
+    "race_result": "all 23 root-module packages passed in final bounded groups",
+    "race_packages": [
+      "client", "cmd/atoll", "cmd/atoll-scheduler", "cmd/transferlab", "console", "integration/peer", "internal/peertrace", "internal/scheduler", "master", "master/meta", "mount", "node", "pkg/access", "pkg/auth", "pkg/contentcrypto", "pkg/edgeidentity", "pkg/keyfile", "pkg/metacrypto", "pkg/peerauth", "pkg/peerhttp", "pkg/peertransport", "pkg/transferbudget", "pkg/types"
+    ],
+    "selected_final_seconds": {
+      "node": 60.871,
+      "master": 409.479,
+      "integration/peer": 438.829,
+      "cmd/atoll": 52.808
+    },
+    "go_vet": "./... passed",
+    "new_regressions": [
+      "same-epoch duplicate notifications do not start another three-attempt group after a persisted failure",
+      "an unreported failure does not permanently block a new bounded attempt",
+      "a newer epoch permits reassignment and cancels the old source",
+      "persisted ranges are not fetched again",
+      "different pairs execute concurrently"
+    ]
+  },
+  "retained_failures_and_limits": [
+    "The pre-fix r22 run produced 21 failed fetch calls across seven notification-driven groups; r23 reduced this to exactly three after the fix. The earlier result is not erased.",
+    "An earlier grouped integration run hit a P2P CLI directory deadline; its isolated rerun and the final full integration package passed.",
+    "An earlier contended Master group had two E2E timeouts and a package watchdog timeout; all named tests passed independently and the final uncontended full Master package passed.",
+    "r24 initially classified the ticket-layer 403 as an expected node 409 and stopped before readback; r25 separated the two fence types and passed all subsequent checks.",
+    "Expired isolated certificates and login sessions were renewed with SKID/AKID and strict TLS verification; no verification or production timeout was disabled.",
+    "The 595.042-second r23 recovery includes real failure and replanning and is not a throughput improvement claim. No sustained slow-link, continuous multi-file or other-NAT performance is inferred.",
+    "This is recovery-only L3, not initial-write swarm, ordinary-read recovery, cross-Client scheduling or default autonomy."
+  ],
+  "cleanup": {
+    "source_isolated_directory": "absent",
+    "target_isolated_directory": "absent",
+    "vps_isolated_directory": "absent",
+    "vps_test_port_runtime_rules": "absent",
+    "vps_permanent_rules": "unchanged_empty",
+    "local_temporary_helpers_and_credential_access": "absent",
+    "formal_services_nat_dns_and_easytier": "unchanged",
+    "main_merge_and_production_deployment": "not performed"
+  }
+}

@@ -1,5 +1,15 @@
 # 内置 P2P：分阶段本地、Linux CI 与隔离公网验收
 
+## 多源分片恢复限定 L3（2026-12-01）
+
+提交 `363717a7b1e1294bd624e1101930681294d15c15` 补齐 pair 级并行、实际连接路径观测、离线 Done 保留、票据目录刷新和有界断源重试。节点先跳过持久 staging 已有的 Range；同一来源三次失败后，只有 Master 持久化失败报告才阻断同 epoch 的重复通知，新 epoch 或清理解除阻断。该修复来自真机发现：旧实现会让每条客户端 206 通知重新启动三轮失败并从头拉取，最终哈希虽正确，但重试并非真正有界。
+
+16 MiB 的 r23 使用同一 VPS Client、会话、peer 和隔离 Master/NAS，layout/confirmations 恒为 `[2,3]`。epoch 2 共有 256 个 AEAD record 分片，客户端与 Done 节点 2 各承担 128 个，成功分片均为 circuit、`fallback=false`、`fallback_upgraded=false`。目标真实拉到 offset 2,229,346 后停止隔离源进程，随后同一失败 range 只出现三次失败：一次实际 circuit stream reset、两次 relay dial 失败，goodput 均为 0。Master 收到 `expected_epoch=2 / retry_shards=true`，epoch 3 由客户端补供缺失范围，源进程恢复后完成提交。最终恢复 595.042 秒、提交 0.008 秒、回读 4.997 秒，双 Done、原 HardUntil 和完整明文 SHA-256 全部通过；严格编排同时断言 `failed_fetch_calls=3`、`final_epoch=3`。
+
+1 MiB 的 r25 进一步在提交后重放 epoch 1 全对象 PUT。Master 换票层返回 `ticket_http_403`，请求未到达节点，因此**不写成节点 409**；随后同一 session 的完整读回、状态查询、双 Done 和哈希均通过，排除会话失效假阳性。验收测试提交为 `3f31953f165f6153d0b2feb6696af5cc013da0d6`。r24 曾误把该 403 当成预期节点 409 而提前失败，已保留并纠正证据分类。
+
+全部 23 个根模块包最终分组 race 与 `go vet ./...` 通过；此前高负载下的 Master/E2E 和 CLI 目录等待超时均单独复跑并保留记录。595 秒包含真实断源与重规划，不是提速证据，也不外推其它 NAS/NAT、连续文件或默认自治。三台隔离目录、本地临时凭据入口和六条 runtime 规则均已清理，permanent 规则未改；未合并 main、未部署现网。见 [脱敏结构化证据](scripts/transferlab/evidence/2026-12-01-write-shard-recovery.json)。
+
 ## 多源分片恢复 L2 执行闭环（2026-11-30）
 
 本批实现 `write-shard-recovery-v1` 的真实执行器：客户端与 Done-source 向 pending 目标提供不同 Range，私有磁盘 staging 绑定对象/epoch/总长度/CRC，完整覆盖后仍经完整 CRC、WriteEpoch fence 和原子发布。重复 Range 幂等，冲突、重叠、跨 epoch 混用和未授权来源拒绝；分片计入容量预留，重启对账，完整发布或退休回收。没有客户端分片的目标通过既有 `PUT /objects` 授权通道启动拉取。
