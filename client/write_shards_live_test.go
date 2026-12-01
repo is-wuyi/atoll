@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +50,8 @@ type shardLiveReport struct {
 	LayoutUnchanged   bool                     `json:"layout_unchanged"`
 	HardUntilSame     bool                     `json:"hard_until_unchanged"`
 	DoubleDone        bool                     `json:"double_done"`
+	LateEpochFenced   bool                     `json:"late_epoch_fenced"`
+	LateEpochFence    string                   `json:"late_epoch_fence"`
 	InitialLegs       []types.WriteTransferLeg `json:"initial_legs"`
 	ShardLegs         []types.WriteShardLeg    `json:"shard_legs"`
 	Done              []uint64                 `json:"done"`
@@ -174,6 +178,14 @@ func TestWriteShardRecoveryLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	commitSeconds := time.Since(started).Seconds()
+	lateErr := c.putRecoveryObject(peerhttp.WithPath(ctx, peerhttp.PathDirect), upload, sourceID, addresses[sourceID], initial.Plan, sealed, 0)
+	var lateHTTP *HTTPError
+	lateEpochFence := ""
+	if errors.As(lateErr, &lateHTTP) && lateHTTP.StatusCode == http.StatusConflict {
+		lateEpochFence = "node_http_409"
+	} else if lateErr != nil && strings.Contains(lateErr.Error(), "申请节点票据: http 403: access denied") {
+		lateEpochFence = "ticket_http_403"
+	}
 	output := filepath.Join(filepath.Dir(cfg.Report), "readback.bin")
 	started = time.Now()
 	if err := c.Get(cfg.Remote, output); err != nil {
@@ -200,7 +212,7 @@ func TestWriteShardRecoveryLive(t *testing.T) {
 		t.Fatalf("final write is not confirmed: %+v", committed)
 	}
 	status := committed.Chunks[0]
-	report := shardLiveReport{Remote: cfg.Remote, InitialEpoch: initial.Plan.Layout.Epoch, RecoveryEpoch: recovered.Plan.Layout.Epoch, FinalEpoch: status.Epoch, SourceNode: sourceID, PendingNode: pendingID, InitialSeconds: initialSeconds, RecoverySeconds: recoverySeconds, CommitSeconds: commitSeconds, ReadbackSeconds: readbackSeconds, PlaintextSHA256OK: sha256.Sum256(plain) == sha256.Sum256(readback), LayoutUnchanged: types.SameUint64Set(initial.Plan.Layout.Nodes, recovered.Plan.Layout.Nodes) && types.SameUint64Set(initial.Plan.Confirmations, recovered.Plan.Confirmations), HardUntilSame: initial.Plan.Recovery.HardUntil.Equal(recovered.Plan.Recovery.HardUntil), DoubleDone: types.ContainsUint64(status.Done, sourceID) && types.ContainsUint64(status.Done, pendingID), InitialLegs: initial.Plan.Transfer.Legs, ShardLegs: recovered.Plan.Recovery.Shards.Legs, Done: status.Done}
+	report := shardLiveReport{Remote: cfg.Remote, InitialEpoch: initial.Plan.Layout.Epoch, RecoveryEpoch: recovered.Plan.Layout.Epoch, FinalEpoch: status.Epoch, SourceNode: sourceID, PendingNode: pendingID, InitialSeconds: initialSeconds, RecoverySeconds: recoverySeconds, CommitSeconds: commitSeconds, ReadbackSeconds: readbackSeconds, PlaintextSHA256OK: sha256.Sum256(plain) == sha256.Sum256(readback), LayoutUnchanged: types.SameUint64Set(initial.Plan.Layout.Nodes, recovered.Plan.Layout.Nodes) && types.SameUint64Set(initial.Plan.Confirmations, recovered.Plan.Confirmations), HardUntilSame: initial.Plan.Recovery.HardUntil.Equal(recovered.Plan.Recovery.HardUntil), DoubleDone: types.ContainsUint64(status.Done, sourceID) && types.ContainsUint64(status.Done, pendingID), LateEpochFenced: lateEpochFence != "", LateEpochFence: lateEpochFence, InitialLegs: initial.Plan.Transfer.Legs, ShardLegs: recovered.Plan.Recovery.Shards.Legs, Done: status.Done}
 	encoded, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +220,7 @@ func TestWriteShardRecoveryLive(t *testing.T) {
 	if err := os.WriteFile(cfg.Report, encoded, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !report.PlaintextSHA256OK || !report.LayoutUnchanged || !report.HardUntilSame || !report.DoubleDone {
+	if !report.PlaintextSHA256OK || !report.LayoutUnchanged || !report.HardUntilSame || !report.DoubleDone || !report.LateEpochFenced {
 		t.Fatalf("live acceptance failed: %s", encoded)
 	}
 	fmt.Printf("live shard recovery complete initial=%.3fs recovery=%.3fs readback=%.3fs\n", initialSeconds, recoverySeconds, readbackSeconds)
