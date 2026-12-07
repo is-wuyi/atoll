@@ -14,6 +14,8 @@ import (
 	"atoll/pkg/types"
 )
 
+var errShardSourceNotReady = errors.New("shard source range is not ready")
+
 func (n *Node) fetchShard(ctx context.Context, source types.NodeInfo, plan types.ReplicationPlan, leg types.WriteShardLeg, attempt int) (resultErr error) {
 	trace := newShardTransferTrace()
 	if n.sec == nil {
@@ -37,6 +39,9 @@ func (n *Node) fetchShard(ctx context.Context, source types.NodeInfo, plan types
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return errShardSourceNotReady
+	}
 	if resp.StatusCode != http.StatusPartialContent {
 		return errors.New("shard source did not return partial content")
 	}
@@ -157,10 +162,14 @@ func (n *Node) pullAssignedShards(objectID uint64) {
 						break
 					}
 					if attempt < 3 {
+						delay := time.Duration(attempt) * time.Second
+						if errors.Is(err, errShardSourceNotReady) {
+							delay = 25 * time.Millisecond
+						}
 						select {
 						case <-runCtx.Done():
 							return
-						case <-time.After(time.Duration(attempt) * time.Second):
+						case <-time.After(delay):
 						}
 					}
 				}

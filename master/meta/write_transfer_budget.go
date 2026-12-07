@@ -120,9 +120,9 @@ func writeTransferLoadsTx(tx *bolt.Tx, now time.Time) (map[uint64]TransferLoad, 
 			if chunk.ID == 0 {
 				return ErrWritePlanConflict
 			}
-			if plan.Recovery != nil && plan.Recovery.Shards != nil {
-				pending := make([]types.WriteShardLeg, 0, len(plan.Recovery.Shards.Legs))
-				for _, leg := range plan.Recovery.Shards.Legs {
+			if shards := types.ActiveWriteShardPlan(plan); shards != nil {
+				pending := make([]types.WriteShardLeg, 0, len(shards.Legs))
+				for _, leg := range shards.Legs {
 					if !types.ContainsUint64(chunk.Done, leg.ToNodeID) || types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
 						pending = append(pending, leg)
 					}
@@ -178,8 +178,8 @@ func validateWriteTransferBudgetTx(tx *bolt.Tx, choice types.WriteChunkPlan, now
 	if err := mergeTransferLoads(loads, protection); err != nil {
 		return err
 	}
-	if choice.Recovery != nil && choice.Recovery.Shards != nil {
-		if err := addShardTransferLoads(loads, choice.Recovery.Shards.Legs); err != nil {
+	if shards := types.ActiveWriteShardPlan(choice); shards != nil {
+		if err := addShardTransferLoads(loads, shards.Legs); err != nil {
 			return err
 		}
 	} else {

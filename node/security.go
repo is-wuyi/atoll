@@ -843,6 +843,13 @@ func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 	if epochErr != nil {
 		return epochErr
 	}
+	sourceEpoch, epochErr := strconv.ParseUint(req.Header.Get(types.WriteShardSourceHeader), 10, 64)
+	if req.Header.Get(types.WriteShardSourceHeader) == "" {
+		sourceEpoch, epochErr = 0, nil
+	}
+	if epochErr != nil {
+		return fmt.Errorf("node security: invalid shard source epoch")
+	}
 	ticketReq := access.TicketRequest{
 		NodeAddr:         req.URL.Host,
 		Method:           req.Method,
@@ -855,6 +862,7 @@ func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 		WriteEpoch:       writeEpoch,
 		Resume:           resume,
 		WriteAttemptID:   writeAttemptID,
+		SourceEpoch:      sourceEpoch,
 		// P2P: this node dials a peer through the runtime transport, so its own
 		// peer id is the source. Legacy ordinary-TCP requests leave it empty.
 		SourcePeerID: s.peerRuntimeID(),

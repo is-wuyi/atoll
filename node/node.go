@@ -1420,6 +1420,10 @@ func (n *Node) Register() error {
 		n.goLife(func(ctx context.Context) { n.sec.renewLoop(ctx) })
 	}
 	n.goLife(func(ctx context.Context) { n.heartbeatLoop(ctx) })
+	if err := n.ResumeShardPulls(); err != nil {
+		n.lifeWG.Done()
+		return err
+	}
 	n.lifeWG.Done()
 	return nil
 }

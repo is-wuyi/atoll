@@ -243,7 +243,7 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 				// 进度计数不能证明任意 range 覆盖；非客户端来源必须已完成整对象校验。
 				if leg.FromNodeID != 0 {
 					complete := types.ContainsUint64(chunk.Done, leg.FromNodeID) && !types.ContainsUint64(chunk.Suspect, leg.FromNodeID)
-					if complete && leg.SourceEpoch != 0 || !complete && (leg.SourceEpoch == 0 || leg.SourceEpoch > old.Layout.Epoch || !writeShardCoverageTx(w.tx, old.Object.ID, leg.FromNodeID, leg.SourceEpoch, leg.Offset, leg.Size)) {
+					if complete && leg.SourceEpoch != 0 || !complete && (leg.SourceEpoch == 0 || leg.SourceEpoch > old.Recovery.Epoch || !writeShardCoverageTx(w.tx, old.Object.ID, leg.FromNodeID, leg.SourceEpoch, leg.Offset, leg.Size)) {
 						return ErrWritePlanConflict
 					}
 				}

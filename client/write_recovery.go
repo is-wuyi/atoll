@@ -351,7 +351,7 @@ func (c *Client) waitRecoveryChunkWithPathRecovery(ctx context.Context, upload t
 
 func (c *Client) uploadRecoveryTargets(ctx context.Context, upload types.WriteUpload, out types.PlanWriteChunkResponse, data []byte) ([]uint64, error) {
 	plan := out.Plan
-	if plan.Recovery != nil && plan.Recovery.Shards != nil {
+	if plan.Shards != nil || plan.Recovery != nil && plan.Recovery.Shards != nil {
 		return c.uploadRecoveryShards(ctx, upload, out, data)
 	}
 	addresses := map[uint64]string{}
@@ -581,6 +581,9 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 		}
 		if err := validatePlannedChunk(geometry, next); err != nil {
 			return err
+		}
+		if next.Plan.Shards != nil && !c.writeShardSwarm {
+			return errors.New("master returned initial shard swarm without negotiated feature")
 		}
 		if next.Plan.Recovery != nil && next.Plan.Recovery.Shards != nil && !c.writeShardRecovery {
 			return errors.New("master returned shard recovery without negotiated feature")

@@ -72,7 +72,7 @@ func shardRecoveryInputWithFailures(old types.WriteChunkPlan, completed []uint64
 			continue
 		}
 		key := fmt.Sprintf("%d/%d", source.NodeID, source.SourceEpoch)
-		if source.NodeID == 0 || !types.ContainsUint64(old.Layout.Nodes, source.NodeID) || completedSet[source.NodeID] || source.SourceEpoch == 0 || source.SourceEpoch > old.Layout.Epoch || seenCoverage[key] || len(source.Ranges) == 0 {
+		if source.NodeID == 0 || !types.ContainsUint64(old.Layout.Nodes, source.NodeID) || completedSet[source.NodeID] || source.SourceEpoch == 0 || source.SourceEpoch > old.Recovery.Epoch || seenCoverage[key] || len(source.Ranges) == 0 {
 			return input, errors.New("invalid verified shard coverage")
 		}
 		seenCoverage[key] = true

@@ -131,7 +131,7 @@ func (s *Server) writePlanningGuard(next http.Handler) http.Handler {
 			}
 			features := []string{types.ObjectIDFeature, types.WritePlanFeature, types.WriteRecoveryFeature, types.WritePathRecoveryFeature}
 			if s.shardRecoveryEnabled() {
-				features = append(features, types.WriteShardRecoveryFeature)
+				features = append(features, types.WriteShardRecoveryFeature, types.WriteShardSwarmFeature)
 			}
 			if transferEnabled {
 				features = append(features, types.WriteTransferFeature)
@@ -402,6 +402,26 @@ func (s *Server) handlePlanWriteChunk(w http.ResponseWriter, r *http.Request) {
 		choice.Recovery = &types.WriteRecovery{Epoch: 1, HardUntil: now.Add(types.WriteRecoveryMaxTime)}
 		if choice.Transfer != nil {
 			choice.Transfer.ExpiresAt = choice.Recovery.HardUntil
+		}
+	}
+	if s.supportsWriteShardSwarm(r) && choice.Recovery != nil && choice.Transfer != nil {
+		shards, shardErr := planInitialShardSwarm(s.shardRecoveryNetwork(world.Network), choice, now)
+		if shardErr != nil {
+			writePlanningError(w, http.StatusUnprocessableEntity, types.WriteNoFeasible, "no feasible initial shard swarm: "+shardErr.Error())
+			return
+		}
+		choice.Shards = shards
+		if roots := initialShardRoots(choice); len(roots) > 0 {
+			choice.Transfer.UploadTargets = roots
+			choice.Transfer.Legs = nil
+			for _, id := range roots {
+				for _, leg := range shards.Legs {
+					if leg.FromNodeID == 0 && leg.ToNodeID == id {
+						choice.Transfer.Legs = append(choice.Transfer.Legs, types.WriteTransferLeg{ToNodeID: id, Path: leg.Path, BPS: leg.BPS})
+						break
+					}
+				}
+			}
 		}
 	}
 	plan, chunk, err := s.store.ReserveWriteChunk(actor, req, choice, snapshot.ProfileRevision, s.nodeMaxAge, time.Now())

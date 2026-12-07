@@ -15,11 +15,22 @@ func writeShardCoverageKey(objectID, nodeID, epoch uint64) []byte {
 	return []byte(fmt.Sprintf("shard-proof/%d/%d/%d", objectID, nodeID, epoch))
 }
 
-func validateShardProofAssignment(plan types.WriteChunkPlan, nodeID uint64, proof types.WriteShardProof) bool {
-	if proof.Size <= 0 || !types.ValidWriteShardRange(plan.Object, proof.Offset, proof.Size) {
+func writeChunkShardPlan(plan types.WriteChunkPlan, epoch uint64) *types.WriteShardPlan {
+	if plan.Shards != nil && epoch == plan.Layout.Epoch {
+		return plan.Shards
+	}
+	if plan.Recovery != nil && epoch == plan.Recovery.Epoch {
+		return plan.Recovery.Shards
+	}
+	return nil
+}
+
+func validateShardProofAssignment(plan types.WriteChunkPlan, epoch, nodeID uint64, proof types.WriteShardProof) bool {
+	shards := writeChunkShardPlan(plan, epoch)
+	if shards == nil || proof.Size <= 0 || !types.ValidWriteShardRange(plan.Object, proof.Offset, proof.Size) {
 		return false
 	}
-	for _, leg := range plan.Recovery.Shards.Legs {
+	for _, leg := range shards.Legs {
 		if leg.ToNodeID == nodeID && leg.Offset == proof.Offset && leg.Size == proof.Size {
 			return true
 		}
@@ -34,13 +45,14 @@ func (s *Store) RecordWriteShardCoverage(report types.WriteShardCoverageReport, 
 	}
 	err := s.write(func(w *txw) error {
 		plan, err := progressPlanTx(w.tx, report.ObjectID, report.NodeID, report.Epoch, now)
-		if err != nil || plan.Recovery.Shards == nil {
+		shards := writeChunkShardPlan(plan, report.Epoch)
+		if err != nil || shards == nil {
 			return ErrWritePlanConflict
 		}
 		failed := map[types.WriteShardSourceFailure]bool{}
 		for _, failure := range report.FailedSources {
 			valid := failure.NodeID != 0
-			for _, leg := range plan.Recovery.Shards.Legs {
+			for _, leg := range shards.Legs {
 				if leg.FromNodeID == failure.NodeID && leg.ToNodeID == report.NodeID && leg.Offset == failure.Offset && leg.Size == failure.Size {
 					valid = true
 					break
@@ -54,7 +66,7 @@ func (s *Store) RecordWriteShardCoverage(report types.WriteShardCoverageReport, 
 		incoming := map[types.WriteShardRange]uint32{}
 		for _, proof := range report.Ranges {
 			key := types.WriteShardRange{Offset: proof.Offset, Size: proof.Size}
-			if _, duplicate := incoming[key]; duplicate || !validateShardProofAssignment(plan, report.NodeID, proof) {
+			if _, duplicate := incoming[key]; duplicate || !validateShardProofAssignment(plan, report.Epoch, report.NodeID, proof) {
 				return ErrWritePlanConflict
 			}
 			incoming[key] = proof.Checksum
@@ -68,7 +80,7 @@ func (s *Store) RecordWriteShardCoverage(report types.WriteShardCoverageReport, 
 			}
 			for _, proof := range persisted.Ranges {
 				rng := types.WriteShardRange{Offset: proof.Offset, Size: proof.Size}
-				if _, duplicate := seen[rng]; duplicate || !validateShardProofAssignment(plan, report.NodeID, proof) {
+				if _, duplicate := seen[rng]; duplicate || !validateShardProofAssignment(plan, report.Epoch, report.NodeID, proof) {
 					return ErrWritePlanConflict
 				}
 				seen[rng] = proof.Checksum

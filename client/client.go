@@ -46,6 +46,7 @@ type Client struct {
 	writeRecovery          bool
 	writePathRecovery      bool
 	writeShardRecovery     bool
+	writeShardSwarm        bool
 	transferBudget         *types.TransferBudget
 	transferUpload         *transferbudget.Limiter
 	transferAdmission      *transferbudget.Limiter

@@ -84,14 +84,17 @@ func validateShardInput(input ShardRecoveryInput, now time.Time) (uint64, error)
 		}
 		seen[source.ID] = true
 	}
-	var total uint64
-	for _, shard := range input.Shards {
-		if shard.Size == 0 || shard.Offset != total {
-			return 0, errors.New("shard ranges must be contiguous and ordered")
+	var end uint64
+	for i, shard := range input.Shards {
+		if shard.Size == 0 || i > 0 && shard.Offset < end || shard.Offset > ^uint64(0)-shard.Size {
+			return 0, errors.New("shard ranges must be ordered and non-overlapping")
 		}
-		total += shard.Size
-		if total < shard.Size {
-			return 0, errors.New("shard range overflow")
+		end = shard.Offset + shard.Size
+	}
+	total := uint64(0)
+	for range input.Shards {
+		if end > total {
+			total = end
 		}
 	}
 	for _, source := range input.Sources {
@@ -301,13 +304,11 @@ func ValidateShardRecoveryPlan(network *ShardRecoveryNetwork, input ShardRecover
 		}
 	}
 	for _, target := range input.Targets {
-		var end uint64
 		for _, shard := range input.Shards {
 			key := fmt.Sprintf("%s/%d", target, shard.Offset)
-			if expected[key] != 1 || shard.Offset != end {
+			if expected[key] != 1 {
 				return errors.New("shard target has a gap or overlap")
 			}
-			end += shard.Size
 		}
 	}
 	authorized := append([]ShardLeg(nil), plan.Legs...)

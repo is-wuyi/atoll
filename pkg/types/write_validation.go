@@ -104,7 +104,21 @@ func ValidateWriteChunkPlan(req PlanWriteChunkRequest, plan WriteChunkPlan) erro
 			return errors.New("invalid write transfer geometry")
 		}
 		roots := map[uint64]bool{}
-		for _, id := range p.UploadTargets {
+		uploadTargets := p.UploadTargets
+		if plan.Shards != nil {
+			uploadTargets = nil
+			seenRoots := map[uint64]bool{}
+			for _, leg := range plan.Shards.Legs {
+				if leg.FromNodeID == 0 && !seenRoots[leg.ToNodeID] {
+					seenRoots[leg.ToNodeID] = true
+					uploadTargets = append(uploadTargets, leg.ToNodeID)
+				}
+			}
+			if !SameUint64Set(uploadTargets, p.UploadTargets) {
+				return errors.New("initial shard roots differ from transfer upload targets")
+			}
+		}
+		for _, id := range uploadTargets {
 			if !seen[id] || roots[id] {
 				return errors.New("upload ingress must be a distinct required replica")
 			}
@@ -124,6 +138,12 @@ func ValidateWriteChunkPlan(req PlanWriteChunkRequest, plan WriteChunkPlan) erro
 			}
 			completed[leg.ToNodeID] = true
 		}
+		if plan.Shards != nil && len(p.Legs) != len(roots) {
+			return errors.New("initial shard legacy legs must contain only client ingress")
+		}
 	}
-	return validateWriteShardRecovery(plan, completedRecovery, targets)
+	if err := validateWriteShardRecovery(plan, completedRecovery, targets); err != nil {
+		return err
+	}
+	return validateWriteShardSwarm(plan, targets)
 }

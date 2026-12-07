@@ -38,6 +38,7 @@ type TicketRequest struct {
 	// object under the current epoch. It never authorizes new payload bytes.
 	Resume         bool   `json:"resume,omitempty"`
 	WriteAttemptID string `json:"write_attempt_id,omitempty"`
+	SourceEpoch    uint64 `json:"source_epoch,omitempty"`
 	SourcePeerID   string `json:"source_peer_id,omitempty"`
 }
 
@@ -61,6 +62,7 @@ type CheckRequest struct {
 	WriteEpoch     uint64 `json:"write_epoch,omitempty"`
 	Resume         bool   `json:"resume,omitempty"`
 	WriteAttemptID string `json:"write_attempt_id,omitempty"`
+	SourceEpoch    uint64 `json:"source_epoch,omitempty"`
 	SourcePeerID   string `json:"source_peer_id,omitempty"`
 }
 

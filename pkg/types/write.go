@@ -8,7 +8,9 @@ const (
 	WriteRecoveryFeature      = "write-recovery-v2"
 	WritePathRecoveryFeature  = "write-path-recovery-v1"
 	WriteShardRecoveryFeature = "write-shard-recovery-v1"
+	WriteShardSwarmFeature    = "write-shard-swarm-v1"
 	WriteShardRecoveryVersion = 1
+	WriteShardSwarmVersion    = 2
 	WriteEpochHeader          = "X-Atoll-Write-Epoch"
 	WriteResumeHeader         = "X-Atoll-Write-Resume"
 	WriteAttemptHeader        = "X-Atoll-Write-Attempt-ID"
@@ -143,6 +145,7 @@ type WriteChunkPlan struct {
 	RequiredConfirmations int                `json:"required_confirmations"`
 	Reasons               []string           `json:"reasons,omitempty"`
 	Transfer              *WriteTransferPlan `json:"transfer,omitempty"`
+	Shards                *WriteShardPlan    `json:"shards,omitempty"`
 	Recovery              *WriteRecovery     `json:"recovery,omitempty"`
 }
 

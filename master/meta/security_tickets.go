@@ -209,6 +209,26 @@ func validateDeviceTicketTx(tx *bolt.Tx, t accessTicketRecord, now time.Time) (t
 	}
 	switch {
 	case t.Request.Method == http.MethodGet && strings.HasPrefix(t.Request.Path, "/objects/"):
+		if t.Request.SourceEpoch != 0 {
+			if t.Request.WriteEpoch != d.WriteEpoch || t.Request.PlanID != "" || t.Request.PlanAttempt != 0 || t.Request.PlanAttemptToken != "" || types.ContainsUint64(d.Suspect, sender.NodeID) || types.ContainsUint64(d.Suspect, t.AudienceNodeID) {
+				return types.ObjectIntegrity{}, ErrAccessTicket
+			}
+			shards, shardErr := writeShardRecoveryForObjectTx(tx, id)
+			if shardErr != nil || shards == nil {
+				return types.ObjectIntegrity{}, ErrAccessTicket
+			}
+			authorized := false
+			for _, leg := range shards.Legs {
+				if leg.FromNodeID == t.AudienceNodeID && leg.ToNodeID == sender.NodeID && leg.SourceEpoch == t.Request.SourceEpoch {
+					authorized = true
+					break
+				}
+			}
+			if !authorized {
+				return types.ObjectIntegrity{}, ErrAccessTicket
+			}
+			break
+		}
 		if !planTargetAllowedTx(tx, t.Request.PlanID, d, sender.NodeID, now) || !types.ContainsUint64(d.Done, t.AudienceNodeID) || types.ContainsUint64(d.Suspect, t.AudienceNodeID) {
 			return types.ObjectIntegrity{}, ErrAccessTicket
 		}
@@ -372,7 +392,7 @@ func (s *Store) CheckAccessTicket(nodeSession string, req access.CheckRequest, n
 		if err := sourcePeerAuthorizedTx(tx, ticket, now); err != nil {
 			return err
 		}
-		normalized, err := normalizeTicketRequest(access.TicketRequest{NodeAddr: node.Addr, Method: req.Method, Path: req.Path, Query: req.Query, PlanID: req.PlanID, PlanAttempt: req.PlanAttempt, PlanAttemptToken: req.PlanAttemptToken, BodyHash: req.BodyHash, WriteEpoch: req.WriteEpoch, Resume: req.Resume, WriteAttemptID: req.WriteAttemptID, SourcePeerID: req.SourcePeerID})
+		normalized, err := normalizeTicketRequest(access.TicketRequest{NodeAddr: node.Addr, Method: req.Method, Path: req.Path, Query: req.Query, PlanID: req.PlanID, PlanAttempt: req.PlanAttempt, PlanAttemptToken: req.PlanAttemptToken, BodyHash: req.BodyHash, WriteEpoch: req.WriteEpoch, Resume: req.Resume, WriteAttemptID: req.WriteAttemptID, SourceEpoch: req.SourceEpoch, SourcePeerID: req.SourcePeerID})
 		if err != nil || normalized != ticket.Request {
 			return ErrAccessTicket
 		}

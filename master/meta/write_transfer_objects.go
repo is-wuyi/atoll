@@ -50,6 +50,9 @@ func writeShardRecoveryForObjectTx(tx *bolt.Tx, objectID uint64) (*types.WriteSh
 	}
 	for _, chunk := range rec.Upload.Chunks {
 		if chunk.Object.ID == objectID {
+			if chunk.Shards != nil {
+				return chunk.Shards, nil
+			}
 			if chunk.Recovery == nil {
 				return nil, nil
 			}

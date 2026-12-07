@@ -31,7 +31,7 @@ func (c *Client) fetchRecoveryShard(ctx context.Context, addr string, plan types
 	end := leg.Offset + leg.Size - 1
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", leg.Offset, end))
 	if leg.SourceEpoch > 0 {
-		req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(plan.Recovery.Epoch, 10))
+		req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(plan.Layout.Epoch, 10))
 		req.Header.Set(types.WriteShardSourceHeader, strconv.FormatUint(leg.SourceEpoch, 10))
 	}
 	resp, err := c.HTTP.Do(req)
@@ -147,7 +147,7 @@ func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload,
 	}
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
-		remaining := time.Until(plan.Recovery.HardUntil)
+		remaining := time.Until(types.WriteShardPlanExpiry(plan))
 		if remaining <= 0 {
 			return context.DeadlineExceeded
 		}
@@ -166,7 +166,7 @@ func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload,
 		if err == nil {
 			req.ContentLength = leg.Size
 			req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", leg.Offset, leg.Offset+leg.Size-1, plan.Object.StoredSize))
-			req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(plan.Recovery.Epoch, 10))
+			req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(plan.Layout.Epoch, 10))
 			req.Header.Set(types.WriteAttemptHeader, requestID)
 			var resp *http.Response
 			resp, err = c.HTTP.Do(req)
@@ -207,18 +207,18 @@ func (c *Client) putRecoveryShard(ctx context.Context, upload types.WriteUpload,
 func (c *Client) notifyRemoteShardTargets(ctx context.Context, out types.PlanWriteChunkResponse, addresses map[uint64]string) error {
 	clientTargets := map[uint64]bool{}
 	paths := map[uint64]string{}
-	for _, leg := range out.Plan.Recovery.Shards.Legs {
+	for _, leg := range types.ActiveWriteShardPlan(out.Plan).Legs {
 		paths[leg.ToNodeID] = leg.Path
 		clientTargets[leg.ToNodeID] = clientTargets[leg.ToNodeID] || leg.FromNodeID == 0
 	}
 	for _, target := range out.Plan.Layout.Nodes {
-		if clientTargets[target] || types.ContainsUint64(out.Plan.Recovery.CompletedNodes, target) {
+		if clientTargets[target] || types.ContainsUint64(out.Chunk.Done, target) || out.Plan.Recovery != nil && types.ContainsUint64(out.Plan.Recovery.CompletedNodes, target) {
 			continue
 		}
 		requestCtx, cancel := context.WithTimeout(peerhttp.WithPath(ctx, peerhttp.Path(paths[target])), c.ioTimeout(1))
 		req, err := http.NewRequestWithContext(requestCtx, http.MethodPut, fmt.Sprintf("%s://%s/objects/%d", c.scheme(), addresses[target], out.Plan.Object.ID), nil)
 		if err == nil {
-			req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(out.Plan.Recovery.Epoch, 10))
+			req.Header.Set(types.WriteEpochHeader, strconv.FormatUint(out.Plan.Layout.Epoch, 10))
 			req.Header.Set(types.WriteShardPullHeader, "true")
 			var resp *http.Response
 			resp, err = c.HTTP.Do(req)
@@ -239,6 +239,9 @@ func (c *Client) notifyRemoteShardTargets(ctx context.Context, out types.PlanWri
 }
 
 func (c *Client) uploadRecoveryShards(ctx context.Context, upload types.WriteUpload, out types.PlanWriteChunkResponse, data []byte) ([]uint64, error) {
+	if types.ActiveWriteShardPlan(out.Plan) == nil {
+		return nil, errors.New("shard plan is missing")
+	}
 	addresses := map[uint64]string{}
 	for _, node := range out.Nodes {
 		addresses[node.ID] = node.Addr
@@ -248,7 +251,7 @@ func (c *Client) uploadRecoveryShards(ctx context.Context, upload types.WriteUpl
 	var failed []uint64
 	var firstErr error
 	slots := make(chan struct{}, 2)
-	for _, leg := range out.Plan.Recovery.Shards.Legs {
+	for _, leg := range types.ActiveWriteShardPlan(out.Plan).Legs {
 		if leg.FromNodeID != 0 {
 			continue
 		}
