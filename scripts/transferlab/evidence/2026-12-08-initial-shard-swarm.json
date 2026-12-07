@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-08",
+  "issue": 7,
+  "source_commit": "f8ce2058e786c641e984a665eddcbecfa6fb35af",
+  "scope": "local_https_and_real_circuit_swarm_with_transactional_relay_reservations",
+  "environment": {"os": "NixOS", "arch": "amd64", "go": "1.26.11"},
+  "https_sample_topology": {"clients": 1, "masters": 1, "storage_nodes": 2, "transport": "https", "certificate_verification": true, "online_device_tickets": true, "libp2p_used": false},
+  "object": {
+    "encoding": "aead-record-v1",
+    "plaintext_bytes": 262144,
+    "stored_bytes": 262276,
+    "records": 4,
+    "plaintext_sha256": "7f9c961b705ac3c81143991264d853a2955c88b00ac5c3daacd08c9802a59abe"
+  },
+  "samples": [
+    {"test": "TestSecureInitialShardSwarmAcrossTwoNodes", "successful_client_first_bytes": 262276, "successful_client_retry_bytes": 0, "successful_peer_bytes": 262276, "master_relay_payload_bytes": 0, "final_epoch": 1, "done": [2, 3], "source_failures": 0, "full_object_puts": 0, "sha256_match": true},
+    {"test": "TestSecureInitialShardSwarmRetriesFailedPeer", "successful_client_first_bytes": 262276, "successful_client_retry_bytes": 262276, "successful_peer_bytes": 131138, "master_relay_payload_bytes": 0, "final_epoch": 2, "done": [2, 3], "source_failures": 3, "failure_kind": "injected_http_503_on_epoch_1_shard_get", "same_layout_confirmations_and_hard_until": true, "full_object_puts": 0, "sha256_match": true}
+  ],
+  "circuit_sample": {
+    "test": "TestInitialShardSwarmUsesRealCircuitForIngressAndPeerRanges",
+    "scope": "local_loopback_with_real_libp2p_relay_and_verified_tls",
+    "path_evidence": "authenticated source identity and /p2p-circuit remote multiaddress on the actual serving stream",
+    "first_client_bytes": 262276,
+    "successful_peer_bytes": 262276,
+    "master_relay_payload_ingress_bytes": 524552,
+    "master_relay_payload_egress_bytes": 524552,
+    "accounting": "sum of successful write ranges confirmed on actual circuit streams; excludes TLS/libp2p overhead, control traffic and readback",
+    "full_object_puts": 0,
+    "final_epoch": 1,
+    "done": [2, 3],
+    "sha256_match": true,
+    "race_test_exit": 0
+  },
+  "separate_checks": {
+    "overlap": {"test": "TestUploadInitialShardSwarmClientAndPeerCompletionEndToEnd", "race_repetitions_passed": 10, "assertion": "receiver attests a completed peer range before a later client request body can send its remaining bytes"},
+    "restart": ["TestResumeShardPullsCompletesAfterNewNodeOpensStaging", "TestResumeShardPullsReportsPublishedObjectAfterLostReceipt"],
+    "ticket_binding": "TestInitialShardSwarmSecureTicketsBindRangeAndProof",
+    "stale_proof_fenced_before_commit": "TestWriteInitialShardSwarmRetriesWithoutReplacingLayout",
+    "shared_relay_reservation": "TestRelayReservationSharesBothDirectionsAndSlotsAcrossWrites"
+  },
+  "local_checks_passed": [
+    "go test -race -p 1 ./... -count=1 (23 root packages, before addition of the separate circuit fixture)",
+    "go test -race ./integration/peer -run '^TestInitialShardSwarmUsesRealCircuitForIngressAndPeerRanges$' -count=1",
+    "go test -race -p 1 ./integration/peer -count=1 (whole package after adding the circuit fixture)",
+    "go vet ./... plus go vet ./integration/peer with the circuit fixture",
+    "go test -race -p 1 ./... -count=1 (prototypes/peertransport)",
+    "go test -race -p 1 -tags integration ./... -count=1 (prototypes/peertransport-production)"
+  ],
+  "prior_ci": {
+    "47752535165": {"head": "cea90ef63bcd344c298abd90cbc0a7a62e206ea3", "conclusion": "failure", "root": "peer completion missing", "prototype": "PUT/GET connection reuse invalidated per-request dial expectations"},
+    "47782133060": {"head": "0f14af8c0ecabdb8d76c3fab3e3e889728e72cda", "conclusion": "success", "scope": "prior baseline, not the current sample build"}
+  },
+  "limitations": {
+    "actual_relay_swarm_sample": "verified only on local loopback; payload is attributed from accepted streams, not NIC or packet counters",
+    "isolated_nas": "not accepted; earlier node registration never reached object transfer, subsequent read-only SSH connection closed before ownership verification",
+    "remote_cleanup": "unverified; no remote mutation during this validation",
+    "wan_goodput": "not measured",
+    "issue_closed": false
+  }
+}
