@@ -52,8 +52,6 @@ func (n *Node) handleShardGet(w http.ResponseWriter, r *http.Request, id uint64)
 		httpError(w, http.StatusConflict, "shard source is not verified")
 		return
 	}
-	stage.mu.Lock()
-	defer stage.mu.Unlock()
 	file, err := os.Open(filepath.Join(stage.dir, shardPartName(start, end-start+1)))
 	if err != nil {
 		httpError(w, http.StatusNotFound, "shard range is not present")

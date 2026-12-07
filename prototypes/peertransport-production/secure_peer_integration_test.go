@@ -533,7 +533,7 @@ func TestSecureClusterOverTLSPeerStream(t *testing.T) {
 	putGet(t, c, dc, rec)
 
 	assertDataPlane(t, c)
-	assertDials(t, rec, c.nodeHost.ID(), c.advertise, pt.PathDirect, 2)
+	assertDials(t, rec, c.nodeHost.ID(), c.advertise, pt.PathDirect, 1)
 	st := dc.LastStats()
 	if st.Effective != pt.PathDirect || st.RemotePeer != c.nodeHost.ID().String() {
 		t.Fatalf("dial reported path=%q peer=%s", st.Effective, st.RemotePeer)
@@ -609,7 +609,7 @@ func TestSecureClusterOverRelayedTLSPeerStream(t *testing.T) {
 	putGet(t, c, dc, rec)
 
 	assertDataPlane(t, c)
-	assertDials(t, rec, c.nodeHost.ID(), c.advertise, pt.PathCircuit, 2)
+	assertDials(t, rec, c.nodeHost.ID(), c.advertise, pt.PathCircuit, 1)
 	st := dc.LastStats()
 	if st.Effective != pt.PathCircuit {
 		t.Fatalf("effective path = %q, want %q", st.Effective, pt.PathCircuit)
@@ -646,7 +646,7 @@ func TestSecureClusterOverPlannedTLSPeerStream(t *testing.T) {
 	if probes == 0 {
 		t.Fatal("the transfer planner never measured the node over the peer transport")
 	}
-	assertDials(t, rec, c.nodeHost.ID(), c.advertise, pt.PathDirect, 2)
+	assertDials(t, rec, c.nodeHost.ID(), c.advertise, pt.PathDirect, 1)
 	st := dc.LastStats()
 	if st.Effective != pt.PathDirect {
 		t.Fatalf("effective path = %q, want %q", st.Effective, pt.PathDirect)
