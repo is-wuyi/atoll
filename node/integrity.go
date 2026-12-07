@@ -229,11 +229,15 @@ func admitWriteEpoch(d types.ObjectIntegrity, epoch uint64) error {
 // runs while the object lock is held, immediately before the rename, so a
 // re-plan that lands during payload transfer blocks the publication.
 func (n *Node) writeEpochFence(objectID uint64, epoch uint64) publishFence {
+	return n.writeEpochFenceWithin(context.Background(), objectID, epoch)
+}
+
+func (n *Node) writeEpochFenceWithin(parent context.Context, objectID uint64, epoch uint64) publishFence {
 	if epoch == 0 {
 		return nil
 	}
 	return func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), verifyTimeout)
+		ctx, cancel := context.WithTimeout(parent, verifyTimeout)
 		defer cancel()
 		plan, err := n.replicationPlan(ctx, objectID)
 		if err != nil {

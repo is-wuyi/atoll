@@ -47,30 +47,37 @@ func addTransferLoad(loads map[uint64]TransferLoad, fromID, toID, bps uint64) er
 	return nil
 }
 
-// Ranges on the same source/target/path share one multiplexed stream and one budgeted connection.
-func addShardTransferLoads(loads map[uint64]TransferLoad, legs []types.WriteShardLeg) error {
-	type connection struct {
-		from, to uint64
-		path     string
-	}
-	connections := map[connection]uint64{}
-	for _, leg := range legs {
-		key := connection{from: leg.FromNodeID, to: leg.ToNodeID, path: leg.Path}
-		connections[key] = max(connections[key], leg.BPS)
-	}
-	for key, bps := range connections {
-		if err := addTransferLoad(loads, key.from, key.to, bps); err != nil {
-			return err
-		}
-	}
-	return nil
+type writeTransferLedger struct {
+	nodes map[uint64]TransferLoad
+	relay TransferLoad
 }
 
-func writeTransferLoadsTx(tx *bolt.Tx, now time.Time) (map[uint64]TransferLoad, error) {
-	loads := map[uint64]TransferLoad{}
+func (l *writeTransferLedger) add(legs []types.WriteTransferLeg) (bool, error) {
+	usesRelay := false
+	for _, leg := range legs {
+		if err := addTransferLoad(l.nodes, leg.FromNodeID, leg.ToNodeID, leg.BPS); err != nil {
+			return false, err
+		}
+		if leg.Path == "circuit" {
+			// Each circuit stream consumes both relay directions but one shared slot.
+			bps, err := addTransferRate(l.relay.UploadBPS, leg.BPS)
+			if err != nil {
+				return false, err
+			}
+			l.relay.UploadBPS, l.relay.DownloadBPS = bps, bps
+			l.relay.Uploads++
+			l.relay.Downloads++
+			usesRelay = true
+		}
+	}
+	return usesRelay, nil
+}
+
+func writeTransferLedgerTx(tx *bolt.Tx, now time.Time) (writeTransferLedger, error) {
+	ledger := writeTransferLedger{nodes: map[uint64]TransferLoad{}}
 	b := tx.Bucket(bucketWrites)
 	if b == nil {
-		return loads, nil
+		return ledger, nil
 	}
 	err := b.ForEach(func(key, raw []byte) error {
 		if !strings.HasPrefix(string(key), "upload/") {
@@ -120,91 +127,90 @@ func writeTransferLoadsTx(tx *bolt.Tx, now time.Time) (map[uint64]TransferLoad, 
 			if chunk.ID == 0 {
 				return ErrWritePlanConflict
 			}
-			if shards := types.ActiveWriteShardPlan(plan); shards != nil {
-				pending := make([]types.WriteShardLeg, 0, len(shards.Legs))
-				for _, leg := range shards.Legs {
-					if !types.ContainsUint64(chunk.Done, leg.ToNodeID) || types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
-						pending = append(pending, leg)
-					}
-				}
-				if err := addShardTransferLoads(loads, pending); err != nil {
-					return err
-				}
-				continue
-			}
-			for _, leg := range plan.Transfer.Legs {
-				if types.ContainsUint64(chunk.Done, leg.ToNodeID) && !types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
-					continue
-				}
-				if err := addTransferLoad(loads, leg.FromNodeID, leg.ToNodeID, leg.BPS); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	return loads, err
-}
-
-func (s *Store) WriteTransferLoads(now time.Time) (map[uint64]TransferLoad, error) {
-	var out map[uint64]TransferLoad
-	err := s.db.View(func(tx *bolt.Tx) error {
-		var err error
-		out, err = writeTransferLoadsTx(tx, now)
-		if err != nil {
-			return err
-		}
-		protection, _, err := protectionLeaseLoadTx(tx, now)
-		if err != nil {
-			return err
-		}
-		return mergeTransferLoads(out, protection)
-	})
-	return out, err
-}
-
-func validateWriteTransferBudgetTx(tx *bolt.Tx, choice types.WriteChunkPlan, now time.Time) error {
-	if choice.Transfer == nil {
-		return nil
-	}
-	loads, err := writeTransferLoadsTx(tx, now)
-	if err != nil {
-		return err
-	}
-	protection, _, err := protectionLeaseLoadTx(tx, now)
-	if err != nil {
-		return err
-	}
-	if err := mergeTransferLoads(loads, protection); err != nil {
-		return err
-	}
-	if shards := types.ActiveWriteShardPlan(choice); shards != nil {
-		if err := addShardTransferLoads(loads, shards.Legs); err != nil {
-			return err
-		}
-	} else {
-		for _, leg := range choice.Transfer.Legs {
-			if err := addTransferLoad(loads, leg.FromNodeID, leg.ToNodeID, leg.BPS); err != nil {
+			if _, err := ledger.add(types.PendingWriteConnections(plan, chunk.Done, chunk.Suspect, now)); err != nil {
 				return err
 			}
 		}
-	}
-	return validateTransferLoadsTx(tx, loads)
+		return nil
+	})
+	return ledger, err
 }
 
-func validateCurrentWriteTransferBudgetTx(tx *bolt.Tx, now time.Time) error {
-	loads, err := writeTransferLoadsTx(tx, now)
-	if err != nil {
-		return err
-	}
+func writeTransferLoadsTx(tx *bolt.Tx, now time.Time) (map[uint64]TransferLoad, error) {
+	ledger, err := writeTransferLedgerTx(tx, now)
+	return ledger.nodes, err
+}
+
+func (s *Store) WriteTransferLoads(now time.Time) (map[uint64]TransferLoad, error) {
+	nodes, _, err := s.WriteTransferUsage(now)
+	return nodes, err
+}
+
+func (s *Store) WriteTransferUsage(now time.Time) (map[uint64]TransferLoad, TransferLoad, error) {
+	var ledger writeTransferLedger
+	err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		ledger, err = writeTransferLedgerTx(tx, now)
+		if err != nil {
+			return err
+		}
+		return ledger.mergeProtection(tx, now)
+	})
+	return ledger.nodes, ledger.relay, err
+}
+
+func (l *writeTransferLedger) mergeProtection(tx *bolt.Tx, now time.Time) error {
 	protection, _, err := protectionLeaseLoadTx(tx, now)
 	if err != nil {
 		return err
 	}
-	if err := mergeTransferLoads(loads, protection); err != nil {
+	return mergeTransferLoads(l.nodes, protection)
+}
+
+func validateWriteTransferBudgetTx(tx *bolt.Tx, choice types.WriteChunkPlan, now time.Time, relayBudget ...types.TransferBudget) error {
+	if choice.Transfer == nil {
+		return nil
+	}
+	ledger, err := writeTransferLedgerTx(tx, now)
+	if err != nil {
 		return err
 	}
-	return validateTransferLoadsTx(tx, loads)
+	usesRelay, err := ledger.add(types.PendingWriteConnections(choice, nil, nil, now))
+	if err != nil {
+		return err
+	}
+	if usesRelay && !relayFits(ledger.relay, relayBudget) {
+		return ErrWriteBudget
+	}
+	return validateWriteTransferLedgerTx(tx, ledger, now)
+}
+
+func validateCurrentWriteTransferBudgetTx(tx *bolt.Tx, choice types.WriteChunkPlan, chunk types.ChunkInfo, now time.Time, relayBudget ...types.TransferBudget) error {
+	ledger, err := writeTransferLedgerTx(tx, now)
+	if err != nil {
+		return err
+	}
+	for _, leg := range types.PendingWriteConnections(choice, chunk.Done, chunk.Suspect, now) {
+		if leg.Path == "circuit" && !relayFits(ledger.relay, relayBudget) {
+			return ErrWriteBudget
+		}
+	}
+	return validateWriteTransferLedgerTx(tx, ledger, now)
+}
+
+func relayFits(load TransferLoad, configured []types.TransferBudget) bool {
+	if len(configured) == 0 || configured[0] == (types.TransferBudget{}) {
+		return true
+	}
+	budget := configured[0]
+	return load.UploadBPS <= budget.UploadBPS && load.DownloadBPS <= budget.DownloadBPS && load.Uploads <= budget.MaxConcurrent
+}
+
+func validateWriteTransferLedgerTx(tx *bolt.Tx, ledger writeTransferLedger, now time.Time) error {
+	if err := ledger.mergeProtection(tx, now); err != nil {
+		return err
+	}
+	return validateTransferLoadsTx(tx, ledger.nodes)
 }
 
 func validateTransferLoadsTx(tx *bolt.Tx, loads map[uint64]TransferLoad) error {

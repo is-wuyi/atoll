@@ -295,6 +295,9 @@ func (c *Client) uploadPlannedChunkAEAD(ctx context.Context, u types.WriteUpload
 	if err := validatePlannedChunk(request, out); err != nil {
 		return err
 	}
+	if out.Plan.Shards != nil && (!c.writeShardSwarm || !c.writeShardRecovery) || out.Plan.Recovery != nil && out.Plan.Recovery.Shards != nil && !c.writeShardRecovery {
+		return errors.New("master returned an unnegotiated shard plan")
+	}
 	if c.transferEnabled && out.Plan.Transfer == nil {
 		return errors.New("master omitted required write transfer plan")
 	}

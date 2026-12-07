@@ -59,12 +59,7 @@ func (n *Node) acceptShard(ctx context.Context, id, writeEpoch uint64, plan type
 		return 0, false, err
 	}
 	stage.mu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			stage.mu.Unlock()
-		}
-	}()
+	defer stage.mu.Unlock()
 	fence, err := n.readFence(id)
 	if err != nil {
 		return 0, false, err
@@ -92,23 +87,25 @@ func (n *Node) acceptShard(ctx context.Context, id, writeEpoch uint64, plan type
 	}
 	proofMS := time.Since(proofStarted).Milliseconds()
 	publishStarted := time.Now()
-	size, complete, err := n.completeShard(id, writeEpoch, plan, stage)
-	publishMS := time.Since(publishStarted).Milliseconds()
-	cleanupMS := int64(0)
-	if err == nil && complete {
-		stage.mu.Unlock()
-		locked = false
-		cleanupStarted := time.Now()
-		if err := n.removeShardStages(id); err != nil {
-			return size, false, err
-		}
-		cleanupMS = time.Since(cleanupStarted).Milliseconds()
-	}
-	log.Printf("write shard stage object=%d target=%d source=%d offset=%d stage_ms=%d proof_ms=%d publish_ms=%d cleanup_ms=%d complete=%t", id, leg.ToNodeID, leg.FromNodeID, leg.Offset, stageMS, proofMS, publishMS, cleanupMS, complete)
+	size, complete, err := n.completeShard(ctx, id, writeEpoch, plan, stage)
+	log.Printf("write shard stage object=%d target=%d source=%d offset=%d stage_ms=%d proof_ms=%d publish_ms=%d complete=%t", id, leg.ToNodeID, leg.FromNodeID, leg.Offset, stageMS, proofMS, time.Since(publishStarted).Milliseconds(), complete)
 	return size, complete, err
 }
 
-func (n *Node) completeShard(id, writeEpoch uint64, plan types.ReplicationPlan, stage *shardStage) (int64, bool, error) {
+func (n *Node) finishShardReceipt(ctx context.Context, object types.ObjectIntegrity) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := n.reportStored(ctx, object); err != nil {
+		return err
+	}
+	// Keep the restart journal until Master has accepted the verified object.
+	if err := n.removeShardStages(object.ObjectID); err != nil {
+		log.Printf("clean completed shard staging object=%d: %v", object.ObjectID, err)
+	}
+	return nil
+}
+
+func (n *Node) completeShard(ctx context.Context, id, writeEpoch uint64, plan types.ReplicationPlan, stage *shardStage) (int64, bool, error) {
 	reader, count, complete, err := stage.reader()
 	if err != nil || !complete {
 		return count, false, err
@@ -116,7 +113,7 @@ func (n *Node) completeShard(id, writeEpoch uint64, plan types.ReplicationPlan, 
 	closer := reader.(io.Closer)
 	defer closer.Close()
 	checksum := &plan.Object.Checksum
-	size, _, err := n.storeVerifiedObjectFenced(id, reader, checksum, plan.Object.Size, n.writeEpochFence(id, writeEpoch))
+	size, _, err := n.storeVerifiedObjectFenced(id, &contextReader{ctx: ctx, r: reader}, checksum, plan.Object.Size, n.writeEpochFenceWithin(ctx, id, writeEpoch))
 	if err != nil {
 		return count, false, err
 	}
@@ -234,14 +231,10 @@ func (n *Node) handleShardPut(w http.ResponseWriter, r *http.Request, id uint64)
 	}
 	if !complete {
 		writeJSON(w, http.StatusPartialContent, map[string]int64{"size": size})
-		go n.pullAssignedShards(id)
+		n.startShardPull(id)
 		return
 	}
-	captured := plan.Object
-	captured.WriteEpoch = writeEpoch
-	receiptCtx, cancelReceipt := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancelReceipt()
-	if err := n.reportStored(receiptCtx, captured); err != nil {
+	if err := n.finishShardReceipt(context.WithoutCancel(ctx), plan.Object); err != nil {
 		if errors.Is(err, errReceiptRejected) || errors.Is(err, errWriteEpochSuperseded) {
 			httpError(w, http.StatusConflict, err.Error())
 			return
@@ -250,5 +243,5 @@ func (n *Node) handleShardPut(w http.ResponseWriter, r *http.Request, id uint64)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]int64{"size": size})
-	go n.pullAssignedShards(id)
+	n.startShardPull(id)
 }

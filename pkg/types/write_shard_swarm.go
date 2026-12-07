@@ -19,8 +19,8 @@ func validateWriteShardSwarm(plan WriteChunkPlan, targets map[uint64]bool) error
 	}
 	coverage := map[uint64][]WriteShardLeg{}
 	clientTargets := map[uint64]bool{}
-	clientRanges := map[WriteShardRange]bool{}
-	sourceRanges := map[uint64]map[WriteShardRange]bool{}
+	clientSources := map[WriteShardRange]uint64{}
+	var clientRanges []WriteShardRange
 	for _, leg := range shards.Legs {
 		if !targets[leg.ToNodeID] || leg.FromNodeID == leg.ToNodeID || leg.FromNodeID != 0 && !targets[leg.FromNodeID] || !ValidWriteShardRange(plan.Object, leg.Offset, leg.Size) || leg.BPS == 0 || leg.BPS > 1<<40 || leg.Path != "http" && leg.Path != "https" && leg.Path != "direct" && leg.Path != "circuit" {
 			return errors.New("invalid initial shard swarm leg")
@@ -30,24 +30,30 @@ func validateWriteShardSwarm(plan WriteChunkPlan, targets map[uint64]bool) error
 				return errors.New("client shard has a source epoch")
 			}
 			rangeKey := WriteShardRange{Offset: leg.Offset, Size: leg.Size}
-			if clientRanges[rangeKey] {
+			if clientSources[rangeKey] != 0 {
 				return errors.New("client range is assigned to multiple ingress nodes")
 			}
-			clientRanges[rangeKey] = true
+			clientSources[rangeKey] = leg.ToNodeID
+			clientRanges = append(clientRanges, rangeKey)
 			clientTargets[leg.ToNodeID] = true
-		} else {
-			if leg.SourceEpoch != plan.Layout.Epoch {
-				return errors.New("initial shard source epoch differs from the write epoch")
-			}
-			if sourceRanges[leg.FromNodeID] == nil {
-				sourceRanges[leg.FromNodeID] = map[WriteShardRange]bool{}
-			}
-			sourceRanges[leg.FromNodeID][WriteShardRange{Offset: leg.Offset, Size: leg.Size}] = true
+		} else if leg.SourceEpoch != plan.Layout.Epoch {
+			return errors.New("initial shard source epoch differs from the write epoch")
 		}
 		coverage[leg.ToNodeID] = append(coverage[leg.ToNodeID], leg)
 	}
 	if len(clientTargets) < 2 {
 		return errors.New("initial shard swarm requires multiple client ingress nodes")
+	}
+	sort.Slice(clientRanges, func(i, j int) bool { return clientRanges[i].Offset < clientRanges[j].Offset })
+	var clientEnd int64
+	for _, rng := range clientRanges {
+		if rng.Offset != clientEnd {
+			return errors.New("client shard ranges must cover each byte exactly once")
+		}
+		clientEnd += rng.Size
+	}
+	if clientEnd != plan.Object.StoredSize {
+		return errors.New("client did not supply the whole object")
 	}
 	for target := range targets {
 		legs := coverage[target]
@@ -61,7 +67,7 @@ func validateWriteShardSwarm(plan WriteChunkPlan, targets map[uint64]bool) error
 				return errors.New("initial shard target has a gap or overlap")
 			}
 			end += leg.Size
-			if leg.FromNodeID != 0 && !sourceRanges[leg.FromNodeID][WriteShardRange{Offset: leg.Offset, Size: leg.Size}] {
+			if leg.FromNodeID != 0 && clientSources[WriteShardRange{Offset: leg.Offset, Size: leg.Size}] != leg.FromNodeID {
 				return errors.New("initial shard source has no assigned range")
 			}
 		}

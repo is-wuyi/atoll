@@ -474,7 +474,7 @@ func liveWriteNodeTx(tx *bolt.Tx, id uint64, maxAge time.Duration, now time.Time
 	return nil
 }
 
-func (s *Store) ReserveWriteChunk(actor WriteActor, req types.PlanWriteChunkRequest, choice types.WriteChunkPlan, profileRevision uint64, nodeMaxAge time.Duration, now time.Time) (types.WriteChunkPlan, types.ChunkInfo, error) {
+func (s *Store) ReserveWriteChunk(actor WriteActor, req types.PlanWriteChunkRequest, choice types.WriteChunkPlan, profileRevision uint64, nodeMaxAge time.Duration, now time.Time, relayBudget ...types.TransferBudget) (types.WriteChunkPlan, types.ChunkInfo, error) {
 	var out types.WriteChunkPlan
 	var chunk types.ChunkInfo
 	if err := types.ValidateWriteChunkPlan(req, choice); err != nil {
@@ -536,7 +536,7 @@ func (s *Store) ReserveWriteChunk(actor WriteActor, req types.PlanWriteChunkRequ
 				return ErrChunkBadSize
 			}
 		}
-		if err := validateWriteTransferBudgetTx(w.tx, choice, now); err != nil {
+		if err := validateWriteTransferBudgetTx(w.tx, choice, now, relayBudget...); err != nil {
 			return err
 		}
 		caps, err := capacitiesTx(w.tx)

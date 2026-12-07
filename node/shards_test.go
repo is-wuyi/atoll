@@ -27,6 +27,7 @@ type shardNodeFixture struct {
 	proofs         *atomic.Int64
 	failures       *atomic.Int64
 	rejectFailures atomic.Bool
+	rejectReceipts atomic.Bool
 	beginAttempts  *atomic.Int64
 	planReads      *atomic.Int64
 	releasePlans   chan struct{}
@@ -42,6 +43,9 @@ func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 	f.plan = types.ReplicationPlan{Protocol: types.WriteIntegrityProtocol, Object: types.ObjectIntegrity{ObjectID: objectID, Size: int64(len(data)), ChecksumKnown: true, Checksum: types.CRC32C(data), Replicas: []uint64{1}, WriteEpoch: 2}, WriteTransfer: &types.WriteTransferPlan{UploadTargets: []uint64{1}, ExpiresAt: expires, Legs: []types.WriteTransferLeg{{ToNodeID: 1, Path: "circuit", BPS: 100}}}, WriteShards: &types.WriteShardPlan{Version: types.WriteShardRecoveryVersion, ExpiresAt: expires, EstimatedSeconds: 1, Legs: []types.WriteShardLeg{{FromNodeID: 0, ToNodeID: 1, Offset: 0, Size: 4, Path: "circuit", BPS: 100}, {FromNodeID: 0, ToNodeID: 1, Offset: 4, Size: 4, Path: "circuit", BPS: 100}}}}
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/nodes/register":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":1}`)
 		case "/files/replication":
 			read := f.planReads.Add(1)
 			if f.releasePlans != nil && read <= 2 {
@@ -86,6 +90,10 @@ func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 			}
 			_, _ = io.WriteString(w, `{"recorded":true}`)
 		case "/files/replicated/verified":
+			if f.rejectReceipts.Load() {
+				http.Error(w, "receipt unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			f.done.Add(1)
 			_, _ = io.WriteString(w, `{"marked":true}`)
 		default:
@@ -102,6 +110,7 @@ func newShardNodeFixture(t *testing.T, data []byte) *shardNodeFixture {
 	f.node = n
 	f.server = httptest.NewServer(n.Handler())
 	t.Cleanup(f.server.Close)
+	t.Cleanup(func() { _ = n.CloseP2P() })
 	return f
 }
 
@@ -114,6 +123,9 @@ func (f *shardNodeFixture) updatePlan(update func()) {
 func (f *shardNodeFixture) restart(t *testing.T) {
 	t.Helper()
 	f.server.Close()
+	if err := f.node.CloseP2P(); err != nil {
+		t.Fatal(err)
+	}
 	n := New(f.node.DataDirForTest(), f.masterURL, "", 1<<30)
 	if err := n.ConfigureTransferBudget(types.TransferBudget{UploadBPS: 1000, DownloadBPS: 1000, MaxConcurrent: 4}); err != nil {
 		t.Fatal(err)
@@ -125,6 +137,7 @@ func (f *shardNodeFixture) restart(t *testing.T) {
 	f.node = n
 	f.server = httptest.NewServer(n.Handler())
 	t.Cleanup(f.server.Close)
+	t.Cleanup(func() { _ = n.CloseP2P() })
 }
 
 func (f *shardNodeFixture) put(t *testing.T, offset, size, total int64, body []byte, epoch uint64) (int, string) {
@@ -233,6 +246,42 @@ func TestShardSourceServesOnlyAssignedPersistedEpoch(t *testing.T) {
 	}
 	if f.proofs.Load() == 0 {
 		t.Fatal("persisted shard was not attested")
+	}
+}
+
+func TestShardSourceServesPublishedObjectAfterStageCleanup(t *testing.T) {
+	data := []byte("abcdefgh")
+	f := newShardNodeFixture(t, data)
+	for offset, body := range map[int64][]byte{0: data[:4], 4: data[4:]} {
+		if code, response := f.put(t, offset, 4, 8, body, 2); code != http.StatusPartialContent && code != http.StatusCreated {
+			t.Fatalf("write offset %d status=%d body=%s", offset, code, response)
+		}
+	}
+	if _, err := os.Stat(f.node.shardStageDir(f.objectID, 2)); !os.IsNotExist(err) {
+		t.Fatalf("published stage was not cleaned: %v", err)
+	}
+	f.updatePlan(func() {
+		f.plan.Object.WriteEpoch = 3
+		f.plan.WriteShards.Legs = []types.WriteShardLeg{{FromNodeID: 1, ToNodeID: 2, Offset: 0, Size: 4, Path: "circuit", BPS: 100, SourceEpoch: 2}}
+	})
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/objects/%d", f.server.URL, f.objectID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=0-3")
+	req.Header.Set(types.WriteEpochHeader, "3")
+	req.Header.Set(types.WriteShardSourceHeader, "2")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusPartialContent || string(body) != "abcd" || resp.Header.Get("Content-Range") != "bytes 0-3/8" {
+		t.Fatalf("published source status=%d range=%q body=%q err=%v", resp.StatusCode, resp.Header.Get("Content-Range"), body, err)
+	}
+	if _, err := os.Stat(f.node.shardStageDir(f.objectID, 2)); !os.IsNotExist(err) {
+		t.Fatalf("read recreated a published stage: %v", err)
 	}
 }
 
@@ -455,13 +504,13 @@ func TestShardPullReportsFailedSourceAfterBoundedAttempts(t *testing.T) {
 	if calls.Load() != 3 || f.objectExists() {
 		t.Fatalf("unbounded retry or partial publication: calls=%d object=%t", calls.Load(), f.objectExists())
 	}
-	f.node.pullAssignedShards(f.objectID)
-	f.node.pullAssignedShards(f.objectID)
+	f.node.pullAssignedShards(t.Context(), f.objectID, false)
+	f.node.pullAssignedShards(t.Context(), f.objectID, false)
 	if calls.Load() != 3 || f.failures.Load() != 1 {
 		t.Fatalf("duplicate notifications restarted a failed epoch: calls=%d reports=%d", calls.Load(), f.failures.Load())
 	}
 	f.updatePlan(func() { f.plan.Object.WriteEpoch = 3 })
-	f.node.pullAssignedShards(f.objectID)
+	f.node.pullAssignedShards(t.Context(), f.objectID, false)
 	if calls.Load() != 6 || f.failures.Load() != 2 {
 		t.Fatalf("new epoch did not permit a bounded replan: calls=%d reports=%d", calls.Load(), f.failures.Load())
 	}
@@ -492,7 +541,7 @@ func TestShardPullDoesNotCacheUnreportedFailure(t *testing.T) {
 	if f.failures.Load() != 3 || calls.Load() != 3 {
 		t.Fatalf("initial bounded attempts did not finish: reports=%d calls=%d", f.failures.Load(), calls.Load())
 	}
-	f.node.pullAssignedShards(f.objectID)
+	f.node.pullAssignedShards(t.Context(), f.objectID, false)
 	if f.failures.Load() != 6 || calls.Load() != 6 {
 		t.Fatalf("unreported failure blocked a new bounded attempt: reports=%d calls=%d", f.failures.Load(), calls.Load())
 	}
@@ -526,7 +575,7 @@ func TestShardPullSkipsPersistedRanges(t *testing.T) {
 	if err := stage.add(f.plan.WriteShards.Legs[0], bytes.NewReader(data[:4])); err != nil {
 		t.Fatal(err)
 	}
-	f.node.pullAssignedShards(f.objectID)
+	f.node.pullAssignedShards(t.Context(), f.objectID, false)
 	if calls.Load() != 1 || !f.objectExists() || f.done.Load() != 1 {
 		t.Fatalf("pull did not resume from persisted coverage: calls=%d object=%t done=%d", calls.Load(), f.objectExists(), f.done.Load())
 	}

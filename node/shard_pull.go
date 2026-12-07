@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -18,10 +19,17 @@ var errShardSourceNotReady = errors.New("shard source range is not ready")
 
 func (n *Node) fetchShard(ctx context.Context, source types.NodeInfo, plan types.ReplicationPlan, leg types.WriteShardLeg, attempt int) (resultErr error) {
 	trace := newShardTransferTrace()
-	if n.sec == nil {
+	if _, peer := n.transferBase().(*peerhttp.Transport); !peer {
 		trace.path.Store(n.scheme())
+		if n.sec != nil && (leg.Path == string(peerhttp.PathDirect) || leg.Path == string(peerhttp.PathRelay)) {
+			return errors.New("P2P shard plan requires a configured peer transport")
+		}
 	}
-	defer func() { trace.finish(plan, leg, attempt, resultErr) }()
+	defer func() {
+		if !errors.Is(resultErr, errShardSourceNotReady) {
+			trace.finish(plan, leg, attempt, resultErr)
+		}
+	}()
 	ctx = trace.context(ctx)
 	ctx = peerhttp.WithPath(ctx, peerhttp.Path(leg.Path))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s://%s/objects/%d", n.scheme(), source.Addr, plan.Object.ObjectID), nil)
@@ -39,11 +47,8 @@ func (n *Node) fetchShard(ctx context.Context, source types.NodeInfo, plan types
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return errShardSourceNotReady
-	}
 	if resp.StatusCode != http.StatusPartialContent {
-		return errors.New("shard source did not return partial content")
+		return fmt.Errorf("shard source returned status %d instead of 206", resp.StatusCode)
 	}
 	wantRange := fmt.Sprintf("bytes %d-%d/%d", leg.Offset, end, plan.Object.Size)
 	if resp.Header.Get("Content-Range") != wantRange {
@@ -58,9 +63,37 @@ func (n *Node) fetchShard(ctx context.Context, source types.NodeInfo, plan types
 	if err != nil || !complete {
 		return err
 	}
-	receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	return n.reportStored(receiptCtx, plan.Object)
+	return n.finishShardReceipt(ctx, plan.Object)
+}
+
+func (n *Node) fetchShardWithRetry(ctx context.Context, source types.NodeInfo, plan types.ReplicationPlan, leg types.WriteShardLeg) error {
+	var err error
+	readyDelay := 50 * time.Millisecond
+	for attempt := 1; attempt <= 3; {
+		err = n.fetchShard(ctx, source, plan, leg, attempt)
+		if err == nil {
+			return nil
+		}
+		var delay time.Duration
+		if errors.Is(err, errShardSourceNotReady) {
+			// Client ingress can still be in flight; wait within the existing lease
+			// without spending the three attempts for a proven but failed source.
+			delay = readyDelay
+			readyDelay = min(2*readyDelay, time.Second)
+		} else {
+			delay = time.Duration(attempt) * time.Second
+			attempt++
+			if attempt > 3 {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return err
 }
 
 type shardPullHandle struct {
@@ -68,14 +101,23 @@ type shardPullHandle struct {
 	cancel context.CancelFunc
 }
 
-func (n *Node) pullAssignedShards(objectID uint64) {
-	plan, err := n.replicationPlan(context.Background(), objectID)
+func (n *Node) startShardPull(objectID uint64) {
+	n.goLife(func(ctx context.Context) { n.pullAssignedShards(ctx, objectID, false) })
+}
+
+func (n *Node) pullAssignedShards(parent context.Context, objectID uint64, restarting bool) {
+	plan, err := n.replicationPlan(parent, objectID)
 	if err != nil || plan.WriteShards == nil {
 		return
 	}
 	epoch := plan.Object.WriteEpoch
 	self := uint64(n.nodeID.Load())
-	if types.ContainsUint64(plan.Object.Done, self) {
+	if types.ContainsUint64(plan.Object.Done, self) && !types.ContainsUint64(plan.Object.Suspect, self) {
+		if restarting {
+			if err := n.removeShardStages(objectID); err != nil {
+				log.Printf("clean completed shard staging object=%d: %v", objectID, err)
+			}
+		}
 		return
 	}
 	if value, ok := n.shardPullFailures.Load(objectID); ok {
@@ -85,12 +127,12 @@ func (n *Node) pullAssignedShards(objectID uint64) {
 		}
 		n.shardPullFailures.CompareAndDelete(objectID, value)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), plan.WriteShards.ExpiresAt)
+	ctx, cancel := context.WithDeadline(parent, plan.WriteShards.ExpiresAt)
 	handle := &shardPullHandle{epoch: epoch, cancel: cancel}
 	actual, loaded := n.pulling.LoadOrStore(objectID, handle)
 	if loaded {
 		old, shardPull := actual.(*shardPullHandle)
-		if !shardPull || old.epoch == handle.epoch || !n.pulling.CompareAndSwap(objectID, actual, handle) {
+		if !shardPull || old.epoch >= handle.epoch || !n.pulling.CompareAndSwap(objectID, actual, handle) {
 			cancel()
 			return
 		}
@@ -105,12 +147,21 @@ func (n *Node) pullAssignedShards(objectID uint64) {
 			break
 		}
 	}
-	if !remoteAssigned {
+	if !remoteAssigned && !restarting {
 		return
 	}
 	stage, err := n.openShardStage(objectID, epoch, plan)
 	if err != nil {
 		return
+	}
+	if restarting {
+		complete, err := n.resumeShardReceipt(ctx, plan, stage)
+		if err != nil || complete {
+			if err != nil && ctx.Err() == nil {
+				log.Printf("resume shard publication object=%d epoch=%d: %v", objectID, epoch, err)
+			}
+			return
+		}
 	}
 	type pair struct {
 		source types.NodeInfo
@@ -155,30 +206,12 @@ func (n *Node) pullAssignedShards(objectID uint64) {
 		go func() {
 			defer wg.Done()
 			for _, leg := range current.legs {
-				var err error
-				for attempt := 1; attempt <= 3; attempt++ {
-					err = n.fetchShard(runCtx, current.source, plan, leg, attempt)
-					if err == nil {
-						break
-					}
-					if attempt < 3 {
-						delay := time.Duration(attempt) * time.Second
-						if errors.Is(err, errShardSourceNotReady) {
-							delay = 25 * time.Millisecond
-						}
-						select {
-						case <-runCtx.Done():
-							return
-						case <-time.After(delay):
-						}
-					}
-				}
-				if err != nil {
+				if err := n.fetchShardWithRetry(runCtx, current.source, plan, leg); err != nil {
 					failed.Do(func() {
 						terminalFailed = true
 						reported := false
 						if ctx.Err() == nil {
-							reported = n.reportShardFailure(context.WithoutCancel(ctx), plan, leg) == nil
+							reported = n.reportShardFailure(ctx, plan, leg) == nil
 						}
 						stop()
 						if current, ok := n.pulling.Load(objectID); reported && ok && current == handle {

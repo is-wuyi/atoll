@@ -115,6 +115,9 @@ func (n *Node) EnableP2P(ctx context.Context, runtime peertransport.RuntimeAPI) 
 
 	n.p2pMu.Lock()
 	defer n.p2pMu.Unlock()
+	if n.lifeIsClosed() {
+		return errP2PClosed
+	}
 	if n.p2p != nil {
 		return errors.New("node P2P already enabled")
 	}
@@ -142,6 +145,10 @@ func (n *Node) StartP2P(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	n.p2pMu.Lock()
+	if n.lifeIsClosed() {
+		n.p2pMu.Unlock()
+		return errP2PClosed
+	}
 	p := n.p2p
 	if p == nil {
 		n.p2pMu.Unlock()
@@ -211,6 +218,7 @@ func (n *Node) StartP2P(ctx context.Context) error {
 		return release(err)
 	}
 	go n.peerPublisherLoop(p)
+	n.startShardResume()
 	return nil
 }
 
@@ -219,12 +227,8 @@ func (n *Node) StartP2P(ctx context.Context) error {
 // 401 kick): a closed node never keeps renewing or kicking sessions in the
 // background. The runtime is owned by the CLI and deliberately not closed here.
 func (n *Node) CloseP2P() error {
-	// 全程持有 p2pMu：串行化与 StartP2P/并行 CloseP2P。关停先置 closed（后续
-	// StartP2P 见 closed 即拒，不再 wg.Add），再 join。
-	n.p2pMu.Lock()
-	defer n.p2pMu.Unlock()
-	// 1) Register 生命周期：拒绝新循环，取消并 join heartbeat/renew/401 kick
-	//    （含首次注册的占位计数——取消能实际中止在途注册 HTTP）。
+	// Close lifecycle admission before joining. A shard worker can still need
+	// p2pMu to unwind an outstanding ticket or resolver call.
 	n.lifeMu.Lock()
 	n.lifeClosed = true
 	lifeCancel := n.lifeCancel
@@ -242,7 +246,9 @@ func (n *Node) CloseP2P() error {
 		n.sec.opMu.Lock()
 		n.sec.opMu.Unlock()
 	}
-	// 2) P2P publisher：取消并 join，安装拒绝型 authorizer（无残余 peer 权威）。
+	// Serializes concurrent CloseP2P calls; new starts are already fenced.
+	n.p2pMu.Lock()
+	defer n.p2pMu.Unlock()
 	p := n.p2p
 	if p == nil {
 		return nil

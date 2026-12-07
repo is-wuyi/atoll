@@ -239,46 +239,63 @@ func (c *Client) notifyRemoteShardTargets(ctx context.Context, out types.PlanWri
 }
 
 func (c *Client) uploadRecoveryShards(ctx context.Context, upload types.WriteUpload, out types.PlanWriteChunkResponse, data []byte) ([]uint64, error) {
-	if types.ActiveWriteShardPlan(out.Plan) == nil {
+	shards := types.ActiveWriteShardPlan(out.Plan)
+	if shards == nil {
 		return nil, errors.New("shard plan is missing")
 	}
 	addresses := map[uint64]string{}
 	for _, node := range out.Nodes {
 		addresses[node.ID] = node.Addr
 	}
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var failed []uint64
-	var firstErr error
-	slots := make(chan struct{}, 2)
-	for _, leg := range types.ActiveWriteShardPlan(out.Plan).Legs {
+	type pair struct {
+		target uint64
+		path   string
+	}
+	byPair := map[pair][]types.WriteShardLeg{}
+	var pairs []pair
+	for _, leg := range shards.Legs {
 		if leg.FromNodeID != 0 {
 			continue
 		}
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
-			return nil, ctx.Err()
+		key := pair{target: leg.ToNodeID, path: leg.Path}
+		if len(byPair[key]) == 0 {
+			pairs = append(pairs, key)
 		}
-		wg.Add(1)
-		go func(leg types.WriteShardLeg) {
-			defer wg.Done()
-			defer func() { <-slots }()
-			putCtx := peerhttp.WithPath(ctx, peerhttp.Path(leg.Path))
-			if err := c.putRecoveryShard(putCtx, upload, out.Plan, leg, addresses[leg.ToNodeID], data); err != nil {
-				mu.Lock()
-				failed = append(failed, leg.ToNodeID)
-				if firstErr == nil {
-					firstErr = err
+		byPair[key] = append(byPair[key], leg)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	failedTargets := map[uint64]bool{}
+	var firstErr error
+	for _, key := range pairs {
+		legs := byPair[key]
+		sort.Slice(legs, func(i, j int) bool { return legs[i].Offset < legs[j].Offset })
+		wg.Go(func() {
+			putCtx := peerhttp.WithPath(ctx, peerhttp.Path(key.path))
+			// A budgeted pair denotes one stream, even when it carries many ranges.
+			for _, leg := range legs {
+				if err := c.putRecoveryShard(putCtx, upload, out.Plan, leg, addresses[key.target], data); err != nil {
+					mu.Lock()
+					failedTargets[key.target] = true
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
 				}
-				mu.Unlock()
 			}
-		}(leg)
+		})
 	}
 	wg.Wait()
-	if err := c.notifyRemoteShardTargets(ctx, out, addresses); err != nil && firstErr == nil {
-		firstErr = err
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if firstErr == nil {
+		firstErr = c.notifyRemoteShardTargets(ctx, out, addresses)
+	}
+	failed := make([]uint64, 0, len(failedTargets))
+	for id := range failedTargets {
+		failed = append(failed, id)
 	}
 	sort.Slice(failed, func(i, j int) bool { return failed[i] < failed[j] })
 	return failed, firstErr

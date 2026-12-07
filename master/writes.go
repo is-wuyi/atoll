@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path"
 	"sort"
@@ -406,9 +407,10 @@ func (s *Server) handlePlanWriteChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.supportsWriteShardSwarm(r) && choice.Recovery != nil && choice.Transfer != nil {
 		shards, shardErr := planInitialShardSwarm(s.shardRecoveryNetwork(world.Network), choice, now)
-		if shardErr != nil {
-			writePlanningError(w, http.StatusUnprocessableEntity, types.WriteNoFeasible, "no feasible initial shard swarm: "+shardErr.Error())
-			return
+		shards, fallbackReason := selectInitialShardSwarm(choice, shards, shardErr)
+		if fallbackReason != "" {
+			log.Printf("write initial shard swarm fallback: %s", fallbackReason)
+			choice.Reasons = append(choice.Reasons, fallbackReason)
 		}
 		choice.Shards = shards
 		if roots := initialShardRoots(choice); len(roots) > 0 {
@@ -424,7 +426,7 @@ func (s *Server) handlePlanWriteChunk(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	plan, chunk, err := s.store.ReserveWriteChunk(actor, req, choice, snapshot.ProfileRevision, s.nodeMaxAge, time.Now())
+	plan, chunk, err := s.store.ReserveWriteChunk(actor, req, choice, snapshot.ProfileRevision, s.nodeMaxAge, time.Now(), s.writePlanner.config.RelayBudget)
 	if err != nil {
 		writePlanningMetaError(w, err)
 		return

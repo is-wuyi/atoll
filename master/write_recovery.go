@@ -50,21 +50,24 @@ func writeRecoveryExclusions(plan types.WriteChunkPlan, failed []uint64) []uint6
 }
 
 func removeRecoveryTransferLoad(network *scheduler.TransferNetwork, old types.WriteChunkPlan, chunk types.ChunkInfo, now time.Time) {
-	if network == nil || old.Transfer == nil || !now.Before(old.Transfer.ExpiresAt) {
+	if network == nil {
 		return
 	}
-	for _, leg := range old.Transfer.Legs {
-		if types.ContainsUint64(chunk.Done, leg.ToNodeID) && !types.ContainsUint64(chunk.Suspect, leg.ToNodeID) {
-			continue
-		}
+	for _, leg := range types.PendingWriteConnections(old, chunk.Done, chunk.Suspect, now) {
+		from, to := strconv.FormatUint(leg.FromNodeID, 10), strconv.FormatUint(leg.ToNodeID, 10)
 		for i := range network.Endpoints {
 			e := &network.Endpoints[i]
-			if leg.FromNodeID != 0 && e.ID == strconv.FormatUint(leg.FromNodeID, 10) {
+			if leg.FromNodeID != 0 && e.ID == from {
 				e.InFlightUploadBPS -= min(e.InFlightUploadBPS, leg.BPS)
 			}
-			if e.ID == strconv.FormatUint(leg.ToNodeID, 10) {
+			if e.ID == to {
 				e.InFlightDownloadBPS -= min(e.InFlightDownloadBPS, leg.BPS)
 			}
+		}
+		if relay := network.Relay; relay != nil && leg.Path == scheduler.TransferRelay {
+			relay.InFlightUploadBPS -= min(relay.InFlightUploadBPS, leg.BPS)
+			relay.InFlightDownloadBPS -= min(relay.InFlightDownloadBPS, leg.BPS)
+			relay.InFlightConcurrent = max(0, relay.InFlightConcurrent-1)
 		}
 	}
 }
@@ -129,7 +132,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 			done = append(done, id)
 		}
 	}
-	if sameLayout {
+	if sameLayout && len(avoidPaths) == 1 {
 		log.Printf("write path recovery probe requested")
 		s.probeRecoveryCircuit(r.Context(), old, done)
 		now = time.Now()
@@ -254,7 +257,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		choice.Transfer.ExpiresAt = old.Recovery.HardUntil
 	}
 	if sameLayout && s.supportsWriteShardRecovery(r) {
-		coverage, coverageErr := s.verifiedShardCoverage(old, done)
+		coverage, coverageErr := s.verifiedShardCoverage(old, done, current.Suspect)
 		if coverageErr != nil {
 			writePlanningMetaError(w, coverageErr)
 			return
@@ -272,7 +275,7 @@ func (s *Server) handleRecoverWriteChunk(w http.ResponseWriter, r *http.Request)
 		}
 		choice.Recovery.Shards = shards
 	}
-	plan, chunk, err := s.store.RecoverWriteChunk(actor, req, old, choice, snapshot.ProfileRevision, s.nodeMaxAge, time.Now())
+	plan, chunk, err := s.store.RecoverWriteChunk(actor, req, old, choice, snapshot.ProfileRevision, s.nodeMaxAge, time.Now(), s.writePlanner.config.RelayBudget)
 	if err != nil {
 		writePlanningMetaError(w, err)
 		return

@@ -3,7 +3,10 @@ package access
 import (
 	"encoding/hex"
 	"errors"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"atoll/pkg/edgeidentity"
@@ -39,6 +42,8 @@ type TicketRequest struct {
 	Resume         bool   `json:"resume,omitempty"`
 	WriteAttemptID string `json:"write_attempt_id,omitempty"`
 	SourceEpoch    uint64 `json:"source_epoch,omitempty"`
+	ShardOffset    int64  `json:"shard_offset,omitempty"`
+	ShardSize      int64  `json:"shard_size,omitempty"`
 	SourcePeerID   string `json:"source_peer_id,omitempty"`
 }
 
@@ -63,6 +68,8 @@ type CheckRequest struct {
 	Resume         bool   `json:"resume,omitempty"`
 	WriteAttemptID string `json:"write_attempt_id,omitempty"`
 	SourceEpoch    uint64 `json:"source_epoch,omitempty"`
+	ShardOffset    int64  `json:"shard_offset,omitempty"`
+	ShardSize      int64  `json:"shard_size,omitempty"`
 	SourcePeerID   string `json:"source_peer_id,omitempty"`
 }
 
@@ -114,6 +121,32 @@ func ValidWriteAttemptID(id string) bool {
 	}
 	_, err := hex.DecodeString(id)
 	return err == nil
+}
+
+// ShardSource parses the epoch and exact byte range of a staged source read.
+// Ordinary GETs keep their existing range semantics and ticket shape.
+func ShardSource(req *http.Request) (uint64, types.WriteShardRange, error) {
+	var rng types.WriteShardRange
+	epochs := req.Header.Values(types.WriteShardSourceHeader)
+	if len(epochs) == 0 {
+		return 0, rng, nil
+	}
+	ranges := req.Header.Values("Range")
+	if req.Method != http.MethodGet || len(epochs) != 1 || len(ranges) != 1 {
+		return 0, rng, errors.New("invalid shard source request")
+	}
+	epoch, err := strconv.ParseUint(epochs[0], 10, 64)
+	if err != nil || epoch == 0 || strconv.FormatUint(epoch, 10) != epochs[0] {
+		return 0, rng, errors.New("invalid shard source epoch")
+	}
+	spec, prefix := strings.CutPrefix(ranges[0], "bytes=")
+	left, right, bounds := strings.Cut(spec, "-")
+	start, err1 := strconv.ParseInt(left, 10, 64)
+	end, err2 := strconv.ParseInt(right, 10, 64)
+	if !prefix || !bounds || err1 != nil || err2 != nil || start < 0 || end < start || end == math.MaxInt64 || left != strconv.FormatInt(start, 10) || right != strconv.FormatInt(end, 10) {
+		return 0, rng, errors.New("invalid shard range")
+	}
+	return epoch, types.WriteShardRange{Offset: start, Size: end - start + 1}, nil
 }
 
 // Transport clones requests so credentials for one destination cannot mutate a caller's request.

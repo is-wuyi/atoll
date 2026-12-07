@@ -106,7 +106,7 @@ func recoveryChunk(rec plannedWriteRecord, in types.Inode, index int) (types.Wri
 // A lost recovery response replays the same epoch; it never consumes another attempt.
 func checkRecoveryRequest(req types.RecoverWriteChunkRequest, plan types.WriteChunkPlan, now time.Time) (bool, error) {
 	req = normalizeRecoveryRequest(req)
-	if !validRecoveryRequest(req) || plan.Recovery == nil || (len(req.AvoidPaths) > 0 || req.RetryShards) && plan.Transfer == nil || req.RetryShards && plan.Recovery.Shards == nil {
+	if !validRecoveryRequest(req) || plan.Recovery == nil || (len(req.AvoidPaths) > 0 || req.RetryShards) && plan.Transfer == nil || req.RetryShards && types.ActiveWriteShardPlan(plan) == nil {
 		return false, ErrWritePlanConflict
 	}
 	r := plan.Recovery
@@ -175,7 +175,7 @@ func expectedRecoveryExclusions(old, next types.WriteChunkPlan, failed []uint64)
 	return out
 }
 
-func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkRequest, previous types.WriteChunkPlan, choice types.WriteChunkPlan, profileRevision uint64, nodeMaxAge time.Duration, now time.Time) (types.WriteChunkPlan, types.ChunkInfo, error) {
+func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkRequest, previous types.WriteChunkPlan, choice types.WriteChunkPlan, profileRevision uint64, nodeMaxAge time.Duration, now time.Time, relayBudget ...types.TransferBudget) (types.WriteChunkPlan, types.ChunkInfo, error) {
 	req = normalizeRecoveryRequest(req)
 	var out types.WriteChunkPlan
 	var result types.ChunkInfo
@@ -344,7 +344,7 @@ func (s *Store) RecoverWriteChunk(actor WriteActor, req types.RecoverWriteChunkR
 		if err := putPlannedWrite(w, rec); err != nil {
 			return err
 		}
-		if err := validateCurrentWriteTransferBudgetTx(w.tx, now); err != nil {
+		if err := validateCurrentWriteTransferBudgetTx(w.tx, choice, chunk, now, relayBudget...); err != nil {
 			return err
 		}
 		out, result = choice, chunk

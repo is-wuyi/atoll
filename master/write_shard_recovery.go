@@ -16,8 +16,7 @@ func (s *Server) shardRecoveryEnabled() bool {
 }
 
 func (s *Server) shardRecoveryNetwork(transfer *scheduler.TransferNetwork) *scheduler.ShardRecoveryNetwork {
-	budget := s.writePlanner.config.RelayBudget
-	return &scheduler.ShardRecoveryNetwork{Transfer: transfer, Relay: &scheduler.EndpointBandwidth{ID: "master", UploadBPS: budget.UploadBPS, DownloadBPS: budget.DownloadBPS, MaxConcurrent: budget.MaxConcurrent}}
+	return &scheduler.ShardRecoveryNetwork{Transfer: transfer, Relay: transfer.Relay}
 }
 
 type VerifiedShardCoverage struct {
@@ -115,7 +114,7 @@ func shardRecoveryInput(old types.WriteChunkPlan, completed []uint64) (scheduler
 	return shardRecoveryInputWithCoverage(old, completed, nil)
 }
 
-func (s *Server) verifiedShardCoverage(old types.WriteChunkPlan, completed []uint64) ([]VerifiedShardCoverage, error) {
+func (s *Server) verifiedShardCoverage(old types.WriteChunkPlan, completed, suspect []uint64) ([]VerifiedShardCoverage, error) {
 	if old.Recovery == nil {
 		return nil, nil
 	}
@@ -125,7 +124,7 @@ func (s *Server) verifiedShardCoverage(old types.WriteChunkPlan, completed []uin
 	}
 	out := make([]VerifiedShardCoverage, 0, len(reports))
 	for _, report := range reports {
-		if len(report.Ranges) == 0 || !types.ContainsUint64(old.Layout.Nodes, report.NodeID) || types.ContainsUint64(completed, report.NodeID) {
+		if len(report.Ranges) == 0 || !types.ContainsUint64(old.Layout.Nodes, report.NodeID) || types.ContainsUint64(completed, report.NodeID) || types.ContainsUint64(suspect, report.NodeID) {
 			continue
 		}
 		coverage := VerifiedShardCoverage{NodeID: report.NodeID, SourceEpoch: report.Epoch}

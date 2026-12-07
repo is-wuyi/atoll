@@ -286,9 +286,14 @@ func (s *Server) writeTransferNetwork(client *types.WriteTransferObservation, sn
 	known := map[uint64]bool{}
 	eligible := map[uint64]bool{}
 	endpointIDs := map[string]bool{"client": true}
-	loads, err := s.store.WriteTransferLoads(now)
+	loads, relayLoad, err := s.store.WriteTransferUsage(now)
 	if err != nil {
 		return nil, err
+	}
+	if s.shardRecoveryEnabled() {
+		budget := s.writePlanner.config.RelayBudget
+		n.Relay = &scheduler.EndpointBandwidth{ID: "master", UploadBPS: budget.UploadBPS, DownloadBPS: budget.DownloadBPS, MaxConcurrent: budget.MaxConcurrent,
+			InFlightUploadBPS: relayLoad.UploadBPS, InFlightDownloadBPS: relayLoad.DownloadBPS, InFlightConcurrent: relayLoad.Uploads}
 	}
 	for _, node := range snapshot.Nodes {
 		known[node.ID] = true

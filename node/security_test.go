@@ -195,7 +195,9 @@ func (fm *fakeSecMaster) serve(w http.ResponseWriter, r *http.Request) {
 		rec, ok := fm.tickets[cr.Token]
 		if !ok ||
 			rec.req.Method != cr.Method || rec.req.Path != cr.Path || rec.req.Query != cr.Query ||
-			rec.req.PlanID != cr.PlanID || rec.req.BodyHash != cr.BodyHash {
+			rec.req.PlanID != cr.PlanID || rec.req.BodyHash != cr.BodyHash ||
+			rec.req.WriteEpoch != cr.WriteEpoch || rec.req.SourceEpoch != cr.SourceEpoch ||
+			rec.req.ShardOffset != cr.ShardOffset || rec.req.ShardSize != cr.ShardSize {
 			// 与真 master 协议一致：node 会话有效但票据不存在/绑定不符 → 403
 			//（节点映射为本地 401；仅 master 不可达才是 503）。
 			http.Error(w, "invalid ticket", http.StatusForbidden)

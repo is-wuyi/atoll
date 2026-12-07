@@ -85,18 +85,13 @@ func validateShardInput(input ShardRecoveryInput, now time.Time) (uint64, error)
 		seen[source.ID] = true
 	}
 	var end uint64
-	for i, shard := range input.Shards {
-		if shard.Size == 0 || i > 0 && shard.Offset < end || shard.Offset > ^uint64(0)-shard.Size {
-			return 0, errors.New("shard ranges must be ordered and non-overlapping")
+	for _, shard := range input.Shards {
+		if shard.Size == 0 || shard.Offset != end || shard.Offset > ^uint64(0)-shard.Size {
+			return 0, errors.New("shard ranges must cover one contiguous object")
 		}
 		end = shard.Offset + shard.Size
 	}
-	total := uint64(0)
-	for range input.Shards {
-		if end > total {
-			total = end
-		}
-	}
+	total := end
 	for _, source := range input.Sources {
 		intervals := append([]ByteRange(nil), source.Available...)
 		sort.Slice(intervals, func(i, j int) bool { return intervals[i].Offset < intervals[j].Offset })
@@ -116,12 +111,11 @@ func filteredShardNetwork(network *ShardRecoveryNetwork, avoid []string, now tim
 		return nil, errors.New("missing shard transfer network")
 	}
 	copy := *network.Transfer
-	if len(avoid) == 1 {
-		copy.Links = nil
-		for _, link := range network.Transfer.Links {
-			if link.Path != avoid[0] {
-				copy.Links = append(copy.Links, link)
-			}
+	copy.Relay = network.Relay
+	copy.Links = nil
+	for _, link := range network.Transfer.Links {
+		if (len(avoid) == 0 || link.Path != avoid[0]) && (link.Path != TransferRelay || network.Relay != nil) {
+			copy.Links = append(copy.Links, link)
 		}
 	}
 	if err := validateTransferNetwork(&copy, now); err != nil {
@@ -131,27 +125,15 @@ func filteredShardNetwork(network *ShardRecoveryNetwork, avoid []string, now tim
 	return &copy, nil
 }
 
-func validRelay(relay *EndpointBandwidth) bool {
-	return relay != nil && relay.ID != "" && relay.UploadBPS > 0 && relay.DownloadBPS > 0 && relay.InFlightUploadBPS <= relay.UploadBPS && relay.InFlightDownloadBPS <= relay.DownloadBPS && relay.MaxConcurrent >= 1 && relay.MaxConcurrent <= 32
-}
-
 func shardLinkRate(network *ShardRecoveryNetwork, link *LinkObservation, from, to string) uint64 {
 	endpoints := endpointIndex(network.Transfer)
-	rate := transferRate(link, endpoints[from], endpoints[to])
-	if rate > 0 && link.Path == TransferRelay {
-		if !validRelay(network.Relay) {
-			return 0
-		}
-		up, down := availableBandwidth(*network.Relay)
-		rate = min(rate, up, down)
-	}
-	return rate
+	return pathRate(network.Transfer, link, endpoints[from], endpoints[to])
 }
 
 func allocateShardRates(network *ShardRecoveryNetwork, legs []ShardLeg) bool {
 	endpoints := endpointIndex(network.Transfer)
 	out, in := map[string]int{}, map[string]int{}
-	relayPairs := map[string]bool{}
+	relayPairs := 0
 	seenPairs := map[string]bool{}
 	for _, leg := range legs {
 		pair := leg.From + "\x00" + leg.To + "\x00" + leg.Path
@@ -162,28 +144,23 @@ func allocateShardRates(network *ShardRecoveryNetwork, legs []ShardLeg) bool {
 		out[leg.From]++
 		in[leg.To]++
 		if leg.Path == TransferRelay {
-			if !validRelay(network.Relay) {
-				return false
-			}
-			relayPairs[pair] = true
+			relayPairs++
 		}
 	}
-	relayOut, relayIn := len(relayPairs), len(relayPairs)
+	if relayPairs > min(network.Transfer.MaxConcurrent, relaySlots(network.Relay)) {
+		return false
+	}
 	for i := range legs {
 		leg := &legs[i]
 		from, to := endpoints[leg.From], endpoints[leg.To]
 		if out[leg.From] > min(network.Transfer.MaxConcurrent, from.MaxConcurrent) || in[leg.To] > min(network.Transfer.MaxConcurrent, to.MaxConcurrent) {
 			return false
 		}
-		if leg.Path == TransferRelay && (relayOut > min(network.Transfer.MaxConcurrent, network.Relay.MaxConcurrent) || relayIn > min(network.Transfer.MaxConcurrent, network.Relay.MaxConcurrent)) {
-			return false
-		}
 		up, _ := availableBandwidth(from)
 		_, down := availableBandwidth(to)
 		leg.BPS = min(up/uint64(max(out[leg.From], from.MaxConcurrent)), down/uint64(max(in[leg.To], to.MaxConcurrent)))
 		if leg.Path == TransferRelay {
-			relayUp, relayDown := availableBandwidth(*network.Relay)
-			leg.BPS = min(leg.BPS, relayUp/uint64(max(relayOut, network.Relay.MaxConcurrent)), relayDown/uint64(max(relayIn, network.Relay.MaxConcurrent)))
+			leg.BPS = min(leg.BPS, relayStreamRate(network.Relay))
 		}
 		if leg.BPS == 0 {
 			return false
@@ -299,7 +276,7 @@ func ValidateShardRecoveryPlan(network *ShardRecoveryNetwork, input ShardRecover
 		if !sourceFound || usableLink(filtered, leg.From, leg.To, leg.Path, now) == nil {
 			return errors.New("invalid shard source or stale path")
 		}
-		if leg.Path == TransferRelay && !validRelay(network.Relay) {
+		if leg.Path == TransferRelay && relayStreamRate(network.Relay) == 0 {
 			return errors.New("circuit shard has no relay budget")
 		}
 	}

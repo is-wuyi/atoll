@@ -204,6 +204,17 @@ func TestWriteShardRetryExcludesFailedSourceWithoutChangingLayout(t *testing.T) 
 	if !types.SameUint64Set(next.Plan.Layout.Nodes, first.Plan.Layout.Nodes) || !types.SameUint64Set(next.Plan.Confirmations, first.Plan.Confirmations) || !next.Plan.Recovery.HardUntil.Equal(first.Plan.Recovery.HardUntil) || !next.Plan.Recovery.RetryShards {
 		t.Fatalf("shard retry changed accepted safety: %+v", next.Plan)
 	}
+	// The legacy retry carries no request-level avoid set (RetryShards is its only
+	// cause), so the plan must inherit the direct-path exclusion from the accepted
+	// recovery it replaces.
+	if !reflect.DeepEqual(first.Plan.Recovery.AvoidPaths, []string{string(peerhttp.PathDirect)}) || !reflect.DeepEqual(next.Plan.Recovery.AvoidPaths, first.Plan.Recovery.AvoidPaths) {
+		t.Fatalf("shard retry did not preserve inherited avoid paths: old=%+v next=%+v", first.Plan.Recovery.AvoidPaths, next.Plan.Recovery.AvoidPaths)
+	}
+	for _, leg := range next.Plan.Recovery.Shards.Legs {
+		if leg.Path == string(peerhttp.PathDirect) {
+			t.Fatalf("inherited avoided path was used after retry: %+v", leg)
+		}
+	}
 	for _, leg := range next.Plan.Recovery.Shards.Legs {
 		if leg.FromNodeID == f.nodes[0] {
 			t.Fatalf("failed source was selected again: %+v", leg)
@@ -224,7 +235,7 @@ func TestWriteShardRecoveryRequiresRelayBudgetAndFeature(t *testing.T) {
 		t.Fatalf("shards were generated without a relay budget: status=%d plan=%+v", rec.Code, recovered.Plan)
 	}
 	f2 := newWritePathRecoveryHTTPFixtureSize(t, 100000)
-	f2.srv.writePlanner.config.RelayBudget = types.TransferBudget{UploadBPS: 1, DownloadBPS: 1, MaxConcurrent: 1}
+	f2.srv.writePlanner.config.RelayBudget = types.TransferBudget{UploadBPS: 1 << 20, DownloadBPS: 4 << 20, MaxConcurrent: 4}
 	f2.addCircuitObservations(t)
 	req = f2.recoveryRequest(peerhttp.PathRelay, "shard-without-feature")
 	if rec := f2.post(t, "/writes/chunks/recover", f2.features, req, &recovered); rec.Code != http.StatusOK || recovered.Plan.Recovery.Shards != nil {

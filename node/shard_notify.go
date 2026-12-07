@@ -29,6 +29,6 @@ func (n *Node) handleShardPull(w http.ResponseWriter, r *http.Request, id uint64
 		httpError(w, http.StatusForbidden, "shard target is not assigned")
 		return
 	}
-	go n.pullAssignedShards(id)
+	n.startShardPull(id)
 	w.WriteHeader(http.StatusAccepted)
 }

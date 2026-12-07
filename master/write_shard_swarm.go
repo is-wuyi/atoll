@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Server) supportsWriteShardSwarm(r *http.Request) bool {
-	return s.shardRecoveryEnabled() && supportsFeature(r, types.WriteShardSwarmFeature)
+	return s.shardRecoveryEnabled() && supportsFeature(r, types.WriteShardSwarmFeature) && supportsFeature(r, types.WriteShardRecoveryFeature)
 }
 
 func formatShardNodeID(id uint64) string { return strconv.FormatUint(id, 10) }
@@ -32,6 +32,9 @@ func planInitialShardSwarm(network *scheduler.ShardRecoveryNetwork, plan types.W
 	}
 	if len(input.Shards) < 2 || len(input.Targets) < 2 {
 		return nil, nil
+	}
+	if !types.SameUint64Set(plan.Layout.Nodes, plan.Confirmations) {
+		return nil, errors.New("initial shard swarm currently requires confirmed ingress at every target")
 	}
 	output, err := scheduler.PlanShardSwarmAt(network, input, plan.Layout.Epoch, now)
 	if err != nil {
@@ -71,4 +74,31 @@ func initialShardRoots(plan types.WriteChunkPlan) []uint64 {
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i] < roots[j] })
 	return roots
+}
+
+// initialShardCoversLayout requires a client ingress leg for every accepted
+// target. A target served only by peers cannot be reached through the client's
+// own measured path when it has to pull on notification, so such a swarm would
+// not be executable by the current client protocol.
+func initialShardCoversLayout(plan types.WriteChunkPlan, shards *types.WriteShardPlan) bool {
+	if shards == nil {
+		return false
+	}
+	return types.SameUint64Set(initialShardRoots(types.WriteChunkPlan{Shards: shards}), plan.Layout.Nodes)
+}
+
+// selectInitialShardSwarm keeps a swarm only when it is executable by the
+// client. Otherwise the caller retains the prevalidated whole-object transfer
+// and records why the swarm was skipped.
+func selectInitialShardSwarm(plan types.WriteChunkPlan, shards *types.WriteShardPlan, planningErr error) (*types.WriteShardPlan, string) {
+	if planningErr != nil {
+		return nil, "initial shard swarm unavailable: " + planningErr.Error()
+	}
+	if shards == nil {
+		return nil, ""
+	}
+	if !initialShardCoversLayout(plan, shards) {
+		return nil, "initial shard swarm skipped: every target requires a measured client ingress"
+	}
+	return shards, ""
 }

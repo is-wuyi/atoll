@@ -17,6 +17,7 @@ import (
 )
 
 var ErrAccessTicket = errors.New("access denied")
+var ErrShardSourceNotReady = errors.New("assigned shard range is not yet available")
 
 const AccessTicketTTL = 2 * time.Minute
 
@@ -74,13 +75,17 @@ func normalizeTicketRequest(req access.TicketRequest) (access.TicketRequest, err
 		}
 		req.PlanID = q.Get("plan_id")
 	}
+	if req.SourceEpoch != 0 {
+		if req.Method != http.MethodGet || !strings.HasPrefix(req.Path, "/objects/") || req.WriteEpoch < req.SourceEpoch || req.Query != "" || req.PlanID != "" || req.PlanAttempt != 0 || req.PlanAttemptToken != "" || req.Resume || req.WriteAttemptID != "" || req.BodyHash != "" || req.ShardOffset < 0 || req.ShardSize <= 0 {
+			return req, ErrAccessTicket
+		}
+	} else if req.ShardOffset != 0 || req.ShardSize != 0 || req.WriteEpoch > 0 && (req.Method != http.MethodPut || !strings.HasPrefix(req.Path, "/objects/") && !strings.HasPrefix(req.Path, "/replicate/") || req.Query != "" || req.PlanID != "") {
+		return req, ErrAccessTicket
+	}
 	if req.PlanID == "" || req.Method != http.MethodGet || !strings.HasPrefix(req.Path, "/objects/") {
 		req.PlanAttempt, req.PlanAttemptToken = 0, ""
 	}
 	if req.Resume && (req.WriteEpoch == 0 || req.Method != http.MethodPut || !strings.HasPrefix(req.Path, "/objects/") || req.Query != "" || req.PlanID != "") {
-		return req, ErrAccessTicket
-	}
-	if req.WriteEpoch > 0 && (req.Method != http.MethodPut || (!strings.HasPrefix(req.Path, "/objects/") && !strings.HasPrefix(req.Path, "/replicate/")) || req.Query != "" || req.PlanID != "") {
 		return req, ErrAccessTicket
 	}
 	if req.SourcePeerID != "" && !peerauth.ValidID(req.SourcePeerID) {
@@ -145,7 +150,7 @@ func validateUserTicketTx(tx *bolt.Tx, t accessTicketRecord, now time.Time) (typ
 		return types.ObjectIntegrity{}, ErrAccessTicket
 	}
 	id, ok := ticketResourceID(t.Request.Path)
-	if !ok || !strings.HasPrefix(t.Request.Path, "/objects/") || t.Request.Query != "" || t.Request.PlanID != "" || t.Request.BodyHash != "" {
+	if !ok || t.Request.SourceEpoch != 0 || !strings.HasPrefix(t.Request.Path, "/objects/") || t.Request.Query != "" || t.Request.PlanID != "" || t.Request.BodyHash != "" {
 		return types.ObjectIntegrity{}, ErrAccessTicket
 	}
 	write := t.Request.Method == http.MethodPut
@@ -210,22 +215,8 @@ func validateDeviceTicketTx(tx *bolt.Tx, t accessTicketRecord, now time.Time) (t
 	switch {
 	case t.Request.Method == http.MethodGet && strings.HasPrefix(t.Request.Path, "/objects/"):
 		if t.Request.SourceEpoch != 0 {
-			if t.Request.WriteEpoch != d.WriteEpoch || t.Request.PlanID != "" || t.Request.PlanAttempt != 0 || t.Request.PlanAttemptToken != "" || types.ContainsUint64(d.Suspect, sender.NodeID) || types.ContainsUint64(d.Suspect, t.AudienceNodeID) {
-				return types.ObjectIntegrity{}, ErrAccessTicket
-			}
-			shards, shardErr := writeShardRecoveryForObjectTx(tx, id)
-			if shardErr != nil || shards == nil {
-				return types.ObjectIntegrity{}, ErrAccessTicket
-			}
-			authorized := false
-			for _, leg := range shards.Legs {
-				if leg.FromNodeID == t.AudienceNodeID && leg.ToNodeID == sender.NodeID && leg.SourceEpoch == t.Request.SourceEpoch {
-					authorized = true
-					break
-				}
-			}
-			if !authorized {
-				return types.ObjectIntegrity{}, ErrAccessTicket
+			if err := validateShardSourceTicketTx(tx, d, sender.NodeID, t, now); err != nil {
+				return types.ObjectIntegrity{}, err
 			}
 			break
 		}
@@ -248,7 +239,39 @@ func validateDeviceTicketTx(tx *bolt.Tx, t accessTicketRecord, now time.Time) (t
 	return d, nil
 }
 
+func validateShardSourceTicketTx(tx *bolt.Tx, d types.ObjectIntegrity, requester uint64, ticket accessTicketRecord, now time.Time) error {
+	req, source := ticket.Request, ticket.AudienceNodeID
+	if req.WriteEpoch != d.WriteEpoch || !types.ContainsUint64(d.Replicas, source) || types.ContainsUint64(d.Suspect, source) || types.ContainsUint64(d.Suspect, requester) {
+		return ErrAccessTicket
+	}
+	plan, err := progressPlanTx(tx, d.ObjectID, requester, req.WriteEpoch, now)
+	if err != nil {
+		return ErrAccessTicket
+	}
+	shards := types.ActiveWriteShardPlan(plan)
+	if shards == nil || !now.Before(shards.ExpiresAt) || !types.ValidWriteShardRange(plan.Object, req.ShardOffset, req.ShardSize) {
+		return ErrAccessTicket
+	}
+	for _, leg := range shards.Legs {
+		if leg.FromNodeID != source || leg.ToNodeID != requester || leg.SourceEpoch != req.SourceEpoch || leg.Offset != req.ShardOffset || leg.Size != req.ShardSize {
+			continue
+		}
+		if types.ContainsUint64(d.Done, source) || writeShardCoverageTx(tx, d.ObjectID, source, leg.SourceEpoch, leg.Offset, leg.Size) {
+			return nil
+		}
+		// Only a current-epoch ingress can be waiting for its first proof.
+		if req.SourceEpoch == req.WriteEpoch {
+			return ErrShardSourceNotReady
+		}
+		break
+	}
+	return ErrAccessTicket
+}
+
 func validateControlTicket(req access.TicketRequest) bool {
+	if req.SourceEpoch != 0 {
+		return false
+	}
 	if _, ok := types.RetirementPathID(req.Path); ok {
 		return req.Method == http.MethodPost && req.Query == "" && types.ValidRetirementToken(req.PlanID) && len(req.BodyHash) == 64
 	}
@@ -366,6 +389,13 @@ func (s *Store) issueTicket(record accessTicketRecord, now time.Time) (access.Ti
 	if err != nil {
 		return access.Ticket{}, err
 	}
+	if req.SourceEpoch != 0 {
+		// The recorded range and its assignment must reach the configured WAL
+		// durability boundary before the ticket leaves the master.
+		if err := s.EnsureDurable(); err != nil {
+			return access.Ticket{}, err
+		}
+	}
 	return access.Ticket{Token: token, ExpiresAt: record.ExpiresAt}, nil
 }
 
@@ -392,7 +422,7 @@ func (s *Store) CheckAccessTicket(nodeSession string, req access.CheckRequest, n
 		if err := sourcePeerAuthorizedTx(tx, ticket, now); err != nil {
 			return err
 		}
-		normalized, err := normalizeTicketRequest(access.TicketRequest{NodeAddr: node.Addr, Method: req.Method, Path: req.Path, Query: req.Query, PlanID: req.PlanID, PlanAttempt: req.PlanAttempt, PlanAttemptToken: req.PlanAttemptToken, BodyHash: req.BodyHash, WriteEpoch: req.WriteEpoch, Resume: req.Resume, WriteAttemptID: req.WriteAttemptID, SourceEpoch: req.SourceEpoch, SourcePeerID: req.SourcePeerID})
+		normalized, err := normalizeTicketRequest(access.TicketRequest{NodeAddr: node.Addr, Method: req.Method, Path: req.Path, Query: req.Query, PlanID: req.PlanID, PlanAttempt: req.PlanAttempt, PlanAttemptToken: req.PlanAttemptToken, BodyHash: req.BodyHash, WriteEpoch: req.WriteEpoch, Resume: req.Resume, WriteAttemptID: req.WriteAttemptID, SourceEpoch: req.SourceEpoch, ShardOffset: req.ShardOffset, ShardSize: req.ShardSize, SourcePeerID: req.SourcePeerID})
 		if err != nil || normalized != ticket.Request {
 			return ErrAccessTicket
 		}

@@ -326,7 +326,7 @@ func (c *Client) waitRecoveryChunkWithPathRecovery(ctx context.Context, upload t
 			}
 		}
 		if len(stalled) > 0 {
-			if plan.Recovery.Shards != nil {
+			if c.writeShardRecovery && types.ActiveWriteShardPlan(plan) != nil {
 				return nil, errWriteShardRetry
 			}
 			return stalled, errors.New("required write replicas made no payload progress")
@@ -456,7 +456,7 @@ func validateRecoveredWritePlanWithCompleted(old, next types.WriteChunkPlan, req
 		}
 		return nil
 	}
-	if !pathRecovery || old.Transfer == nil || !types.SameUint64Set(next.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(next.Confirmations, old.Confirmations) || next.RequiredConfirmations != old.RequiredConfirmations || !types.SameUint64Set(next.Recovery.Excluded, old.Recovery.Excluded) {
+	if !pathRecovery && !req.RetryShards || old.Transfer == nil || !types.SameUint64Set(next.Layout.Nodes, old.Layout.Nodes) || !types.SameUint64Set(next.Confirmations, old.Confirmations) || next.RequiredConfirmations != old.RequiredConfirmations || !types.SameUint64Set(next.Recovery.Excluded, old.Recovery.Excluded) {
 		return errors.New("master changed the accepted layout during path recovery")
 	}
 	for _, id := range completed {
@@ -531,9 +531,13 @@ func (c *Client) uploadRecoverableChunk(ctx context.Context, upload types.WriteU
 			c.transferObservation = nil
 			c.transferMu.Unlock()
 			requiredPath := peerhttp.PathUnknown
-			if len(avoidPaths) == 1 && avoidPaths[0] == string(peerhttp.PathDirect) || retryShards {
-				// A reachable but slow direct probe never discovers its relay alternative.
-				// Path and shard recovery need fresh circuit evidence.
+			paths := avoidPaths
+			if retryShards {
+				paths = out.Plan.Recovery.AvoidPaths
+			}
+			if len(paths) == 1 && paths[0] == string(peerhttp.PathDirect) {
+				// Only a direct exclusion requires fresh circuit evidence. A
+				// failed source can be reassigned over ordinary HTTPS or direct.
 				requiredPath = peerhttp.PathRelay
 			}
 			observation, err := c.observeWriteTransferOnPath(ctx, upload, requiredPath)

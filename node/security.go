@@ -843,12 +843,9 @@ func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 	if epochErr != nil {
 		return epochErr
 	}
-	sourceEpoch, epochErr := strconv.ParseUint(req.Header.Get(types.WriteShardSourceHeader), 10, 64)
-	if req.Header.Get(types.WriteShardSourceHeader) == "" {
-		sourceEpoch, epochErr = 0, nil
-	}
-	if epochErr != nil {
-		return fmt.Errorf("node security: invalid shard source epoch")
+	sourceEpoch, shardRange, err := access.ShardSource(req)
+	if err != nil {
+		return err
 	}
 	ticketReq := access.TicketRequest{
 		NodeAddr:         req.URL.Host,
@@ -863,6 +860,8 @@ func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 		Resume:           resume,
 		WriteAttemptID:   writeAttemptID,
 		SourceEpoch:      sourceEpoch,
+		ShardOffset:      shardRange.Offset,
+		ShardSize:        shardRange.Size,
 		// P2P: this node dials a peer through the runtime transport, so its own
 		// peer id is the source. Legacy ordinary-TCP requests leave it empty.
 		SourcePeerID: s.peerRuntimeID(),
@@ -882,6 +881,9 @@ func (s *nodeSecurity) authorizePeer(req *http.Request) error {
 		if rerr := s.renewAfterRejection(req.Context(), sent); rerr == nil {
 			status, err = s.postJSON(req.Context(), s.node.httpClient, "/security/tickets", ticketReq, &tk)
 		}
+	}
+	if sourceEpoch != 0 && status == http.StatusConflict {
+		return errShardSourceNotReady
 	}
 	if err != nil {
 		return fmt.Errorf("node security: ticket for %s %s: %w", req.Method, req.URL.Path, err)
@@ -1055,6 +1057,11 @@ func (s *nodeSecurity) wrapHandler(next http.Handler) http.Handler {
 			httpError(w, http.StatusBadRequest, epochErr.Error())
 			return
 		}
+		sourceEpoch, shardRange, err := access.ShardSource(r)
+		if err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeAttemptID, epochErr := access.WriteAttemptID(r)
 		if epochErr != nil {
 			httpError(w, http.StatusBadRequest, epochErr.Error())
@@ -1097,6 +1104,9 @@ func (s *nodeSecurity) wrapHandler(next http.Handler) http.Handler {
 			WriteEpoch:       writeEpoch,
 			Resume:           resume,
 			WriteAttemptID:   writeAttemptID,
+			SourceEpoch:      sourceEpoch,
+			ShardOffset:      shardRange.Offset,
+			ShardSize:        shardRange.Size,
 			SourcePeerID:     peerauth.SourcePeerID(r.Context()),
 		})
 		if err != nil {

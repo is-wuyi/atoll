@@ -51,14 +51,17 @@ func (s *Store) RecordWriteShardCoverage(report types.WriteShardCoverageReport, 
 		}
 		failed := map[types.WriteShardSourceFailure]bool{}
 		for _, failure := range report.FailedSources {
-			valid := failure.NodeID != 0
+			if failure.NodeID == 0 || failed[failure] {
+				return ErrWritePlanConflict
+			}
+			valid := false
 			for _, leg := range shards.Legs {
 				if leg.FromNodeID == failure.NodeID && leg.ToNodeID == report.NodeID && leg.Offset == failure.Offset && leg.Size == failure.Size {
 					valid = true
 					break
 				}
 			}
-			if !valid || failed[failure] {
+			if !valid {
 				return ErrWritePlanConflict
 			}
 			failed[failure] = true

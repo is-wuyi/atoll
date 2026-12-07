@@ -154,6 +154,7 @@ type peerMaster struct {
 type masterOpts struct {
 	contentKEK       *contentcrypto.KEK
 	transferPlanning bool
+	relayBudget      types.TransferBudget
 	maxReplicas      int
 	// handlerWrapper is test-only; it wraps the real Master handler after
 	// peertrace. A test may copy non-secret request facts but must not read or
@@ -195,7 +196,7 @@ func newPeerMasterOpts(t *testing.T, pki *testPKI, o masterOpts) *peerMaster {
 	if maxReplicas == 0 {
 		maxReplicas = 4
 	}
-	if err := srv.EnableWritePlanning(master.WritePlanningConfig{MaxReplicas: maxReplicas, TransferPlanning: o.transferPlanning}); err != nil {
+	if err := srv.EnableWritePlanning(master.WritePlanningConfig{MaxReplicas: maxReplicas, TransferPlanning: o.transferPlanning, RelayBudget: o.relayBudget}); err != nil {
 		t.Fatalf("EnableWritePlanning: %v", err)
 	}
 

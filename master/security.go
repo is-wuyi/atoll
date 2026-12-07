@@ -149,6 +149,10 @@ func (s *Server) securityHandler(next http.Handler) http.Handler {
 				}
 				out, err = s.store.IssueUserTicket(token, spaceID, req, time.Now())
 			}
+			if errors.Is(err, meta.ErrShardSourceNotReady) {
+				httpError(w, http.StatusConflict, "assigned shard range is not yet available")
+				return
+			}
 			if err != nil {
 				httpError(w, http.StatusForbidden, "access denied")
 				return

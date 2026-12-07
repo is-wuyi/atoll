@@ -21,6 +21,7 @@ type EndpointBandwidth struct {
 	DownloadBPS         uint64 `json:"download_bps"`
 	InFlightUploadBPS   uint64 `json:"in_flight_upload_bps"`
 	InFlightDownloadBPS uint64 `json:"in_flight_download_bps"`
+	InFlightConcurrent  int    `json:"in_flight_concurrent,omitempty"`
 	MaxConcurrent       int    `json:"max_concurrent"`
 }
 
@@ -40,6 +41,7 @@ type TransferNetwork struct {
 	Origin           string              `json:"origin"`
 	Endpoints        []EndpointBandwidth `json:"endpoints"`
 	Links            []LinkObservation   `json:"links"`
+	Relay            *EndpointBandwidth  `json:"relay,omitempty"`
 	MaxUploadTargets int                 `json:"max_upload_targets"`
 	MaxConcurrent    int                 `json:"max_concurrent"`
 	PlanTTLSeconds   int                 `json:"plan_ttl_seconds"`
@@ -94,6 +96,30 @@ func availableBandwidth(e EndpointBandwidth) (uint64, uint64) {
 	return e.UploadBPS - e.InFlightUploadBPS, e.DownloadBPS - e.InFlightDownloadBPS
 }
 
+func relaySlots(relay *EndpointBandwidth) int {
+	if relay == nil || relay.ID == "" || relay.UploadBPS == 0 || relay.DownloadBPS == 0 || relay.InFlightUploadBPS >= relay.UploadBPS || relay.InFlightDownloadBPS >= relay.DownloadBPS || relay.InFlightConcurrent < 0 || relay.MaxConcurrent < 1 || relay.MaxConcurrent > 32 {
+		return 0
+	}
+	return max(0, relay.MaxConcurrent-relay.InFlightConcurrent)
+}
+
+func relayStreamRate(relay *EndpointBandwidth) uint64 {
+	slots := relaySlots(relay)
+	if slots == 0 {
+		return 0
+	}
+	up, down := availableBandwidth(*relay)
+	return min(up, down) / uint64(slots)
+}
+
+func pathRate(n *TransferNetwork, link *LinkObservation, source, target EndpointBandwidth) uint64 {
+	rate := transferRate(link, source, target)
+	if n.Relay != nil && link.Path == TransferRelay {
+		rate = min(rate, relayStreamRate(n.Relay))
+	}
+	return rate
+}
+
 func usableLink(n *TransferNetwork, from, to, path string, now time.Time) *LinkObservation {
 	if n.index != nil {
 		return n.index[from+"\x00"+to+"\x00"+path]
@@ -101,7 +127,7 @@ func usableLink(n *TransferNetwork, from, to, path string, now time.Time) *LinkO
 	var best *LinkObservation
 	for i := range n.Links {
 		l := &n.Links[i]
-		if l.From != from || l.To != to || path != "" && l.Path != path || !l.Available || l.Confidence < n.MinConfidence || !now.Before(l.ValidUntil) {
+		if l.From != from || l.To != to || path != "" && l.Path != path || !l.Available || l.Confidence < n.MinConfidence || !now.Before(l.ValidUntil) || l.Path == TransferRelay && n.Relay != nil && relayStreamRate(n.Relay) == 0 {
 			continue
 		}
 		if preferLink(n, from, to, l, best) {
@@ -115,7 +141,7 @@ func indexTransferNetwork(n *TransferNetwork, now time.Time) {
 	n.index = make(map[string]*LinkObservation, len(n.Links)*2)
 	for i := range n.Links {
 		link := &n.Links[i]
-		if !link.Available || link.Confidence < n.MinConfidence || !now.Before(link.ValidUntil) {
+		if !link.Available || link.Confidence < n.MinConfidence || !now.Before(link.ValidUntil) || link.Path == TransferRelay && n.Relay != nil && relayStreamRate(n.Relay) == 0 {
 			continue
 		}
 		key := link.From + "\x00" + link.To + "\x00"
@@ -139,8 +165,8 @@ func preferLink(n *TransferNetwork, from, to string, candidate, best *LinkObserv
 		return true
 	}
 	endpoints := endpointIndex(n)
-	candidateRate := transferRate(candidate, endpoints[from], endpoints[to])
-	bestRate := transferRate(best, endpoints[from], endpoints[to])
+	candidateRate := pathRate(n, candidate, endpoints[from], endpoints[to])
+	bestRate := pathRate(n, best, endpoints[from], endpoints[to])
 	if candidateRate != bestRate {
 		return candidateRate > bestRate
 	}
@@ -235,7 +261,7 @@ func planWriteTransfer(n *TransferNetwork, targets, confirms []string, size uint
 					if l == nil {
 						continue
 					}
-					rate := transferRate(l, endpoints[from], endpoints[id]) / uint64(assigned[from]+1)
+					rate := pathRate(n, l, endpoints[from], endpoints[id]) / uint64(assigned[from]+1)
 					if rate > score || rate != 0 && rate == score && from < source {
 						source, selected, score = from, l, rate
 					}
@@ -267,9 +293,16 @@ func planWriteTransfer(n *TransferNetwork, targets, confirms []string, size uint
 
 func allocateTransferRates(n *TransferNetwork, p *WriteTransfer, endpoints map[string]EndpointBandwidth, now time.Time) bool {
 	out, in := map[string]int{}, map[string]int{}
+	circuits := 0
 	for _, l := range p.Legs {
 		out[l.From]++
 		in[l.To]++
+		if l.Path == TransferRelay {
+			circuits++
+		}
+	}
+	if n.Relay != nil && circuits > relaySlots(n.Relay) {
+		return false
 	}
 	for i := range p.Legs {
 		leg := &p.Legs[i]
@@ -283,6 +316,9 @@ func allocateTransferRates(n *TransferNetwork, p *WriteTransfer, endpoints map[s
 		// budgets. Historical goodput belongs only to route/ETA estimates; using
 		// it here would feed a slow, already-paced sample back into the next flow.
 		leg.BPS = min(up/uint64(max(out[leg.From], from.MaxConcurrent)), down/uint64(max(in[leg.To], to.MaxConcurrent)))
+		if n.Relay != nil && leg.Path == TransferRelay {
+			leg.BPS = min(leg.BPS, relayStreamRate(n.Relay))
+		}
 		if leg.BPS == 0 {
 			return false
 		}
